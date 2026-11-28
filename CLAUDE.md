@@ -668,8 +668,12 @@ column hangs from the ground, so with 0 the ground cooled its own down-welling f
 still falling); with 1 it settles onto the level-1 air (1493.8 K, net -> 0). Byte check here: `ATM_SFC_LDOWN=0`
 on the new build = `fec905e` with `ATM_SFC_COUPLE=1 ATM_PROGNOSTIC_T=1 ATM_SFC_ACCEL=1e4`, 4 it, 4 threads, 27 of
 27 output files (every writer at 2, the restart dump included); the log differs only in the "graupel fall found"
-cell, picked by thread order at equal P. NOT YET MEASURED in this tree: the 400-it pair L1 / L0
-(python/ldown_2026-11-28, configs and binaries in place, postponed by the user to 2026-11-29).
+cell, picked by thread order at equal P. MEASURED 2026-11-28 in this tree (python/ldown_2026-11-28, 400 it from scratch, `ATM_PROGNOSTIC_T=1
+ATM_SFC_COUPLE=1 ATM_SFC_ACCEL=1e4`, 6 threads, ~2.1 h each), L1 (=1) / L0 (=0): NO DIFFERENCE beyond the last
+digits -- equator ground 513.15 -> 513.10 K in both, OLR 197.23 / 197.25 W/m2, mean T 511.199 / 511.201 K,
+precipitation equal. Here the radiative-equilibrium level-1 air and the actual one agree to ~0.2 K (509.33 /
+509.17 K at the end), unlike ATHAD's 9 K, so the two Ldown are the same. The ground barely moves at ACCEL 1e4:
+one iteration is ~0.03 s here, so tau = 300 s and +120 W/m2 gives ~2e-4 K per call.
 
 ## `FluidPhase` -- which fluid is where, ocean included (2026-11-28), output only, `ATM_FLUID_PHASE` default 1 (=0: not written)
 
