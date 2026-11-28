@@ -655,8 +655,21 @@ time. With 1, in the time loop's call only (other callers of `run()` keep the Ne
 Both are written AFTER the blend, so the blend no longer touches the ground. `ATM_SFC_HEATCAP` [J/m2/K]
 default 2.1e8 (a 50 m water layer), `ATM_SFC_ACCEL` default 1. At ACCEL 1 the ground is practically constant
 over any affordable run (one iteration is ~0.03 s on `L_atm` here; +180 W/m2 moves it ~1e-8 K per iteration),
-so the ACCEL value is part of the decision. Prints its settings once. Not measured yet; next:
-`ATM_SFC_COUPLE=1` with `ATM_SFC_DIAG`.
+so the ACCEL value is part of the decision. Prints its settings once. Measured 2026-11-28 at ACCEL 1
+(python/sfccpl_2026-11-28, 200 it from scratch): the equatorial ground holds (513.09 K) where the Newton step
+moves it 513 -> 535 K.
+
+**`ATM_SFC_LDOWN`** (with `ATM_SFC_COUPLE=1` only; default 1 since 2026-11-28, 0 restores; ported from ATHAD
+`8fdd7a6`; user: "the coupled ground should take its downward longwave from the actual/prognostic air"). 1 = the
+coupled ground's Ldown is the down sweep on the temperatures as they ENTERED the routine (the same actual air H
+uses), with the call's layer emissivities; 0 = `dn[i_mount+1]` of the radiative-equilibrium column the solve
+writes. WHY (measured on ATHAD, python/tskin_2026-11-28, 400 it, `ATM_PROGNOSTIC_T=1 ATM_SFC_ACCEL=1e4`): that
+column hangs from the ground, so with 0 the ground cooled its own down-welling flux (equator 1500 -> 1474.5 K,
+still falling); with 1 it settles onto the level-1 air (1493.8 K, net -> 0). Byte check here: `ATM_SFC_LDOWN=0`
+on the new build = `fec905e` with `ATM_SFC_COUPLE=1 ATM_PROGNOSTIC_T=1 ATM_SFC_ACCEL=1e4`, 4 it, 4 threads, 27 of
+27 output files (every writer at 2, the restart dump included); the log differs only in the "graupel fall found"
+cell, picked by thread order at equal P. NOT YET MEASURED in this tree: the 400-it pair L1 / L0
+(python/ldown_2026-11-28, configs and binaries in place, postponed by the user to 2026-11-29).
 
 ## `FluidPhase` -- which fluid is where, ocean included (2026-11-28), output only, `ATM_FLUID_PHASE` default 1 (=0: not written)
 
