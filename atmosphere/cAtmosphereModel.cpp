@@ -1,3 +1,6 @@
+#include <cstdio>
+#include <string>
+#include <map>
 /*
  * Atmosphere General Circulation Modell(AGCM) applied to laminar flow
  * program for the computation of geo-atmospherical circulating flows in a spherical shell
@@ -461,6 +464,61 @@ static void iceCensusFn(cAtmosphereModel& m, const char* where)
 // before quoting a number.
 //
 // Default ON, matching ATHAD. ATM_SKIN_GREY=0 restores the old behaviour for A/B.
+// ATM_GROUND_PROBE=1 (print-only, default 0) -- WHAT WRITES THE GROUND ROW (register row HAD-SURF-BC).
+// The coupled ground (ATM_SFC_COUPLE=1, ACCEL 1) can move ~1e-8 K per iteration by its own balance, yet it fell
+// ~2 K over 200 iterations, so something else writes t at i = 0. This snapshots t.x[0][j][k] at named stages of
+// the time loop and accumulates, per stage, the change since the previous stage: the cos-lat weighted mean, the
+// equator (j = (jm-1)/2, k = 0) and the north pole row (j = 0, k = 0), in K, plus the largest single |change|
+// anywhere on the row. Stages are visited in loop order and the chain is continuous, so the stage sums add up to
+// the row's total change. Printed at the diagnostic stride and at the last iteration. Reads only.
+static void groundProbe(cAtmosphereModel& m, const char* stage, int iter_n, int nm)
+{
+    static const bool on = [](){ const char* e = getenv("ATM_GROUND_PROBE"); return e && atoi(e) != 0; }();
+    if (!on) return;
+    struct Acc { double mean = 0.0, eq = 0.0, np = 0.0, maxabs = 0.0; long calls = 0; };
+    static std::vector<double> prev;
+    static std::vector<std::string> order;
+    static std::map<std::string, Acc> acc;
+    const int jm = m.jm, km = m.km;
+    const size_t N = (size_t)jm * km;
+    const double T0 = m.t_0;
+    if (prev.empty()) {
+        prev.resize(N);
+        for (int j = 0; j < jm; j++) for (int k = 0; k < km; k++) prev[(size_t)j * km + k] = m.t.x[0][j][k] * T0;
+    } else {
+        double sw = 0.0, sd = 0.0, mx = 0.0;
+        for (int j = 0; j < jm; j++) {
+            const double w = cos((j / (double)(jm - 1) - 0.5) * M_PI);
+            for (int k = 0; k < km; k++) {
+                const size_t n = (size_t)j * km + k;
+                const double T = m.t.x[0][j][k] * T0, d = T - prev[n];
+                sw += w; sd += w * d; if (fabs(d) > mx) mx = fabs(d);
+            }
+        }
+        const std::string key(stage);
+        if (!acc.count(key)) order.push_back(key);
+        Acc& a = acc[key];
+        a.mean += sd / sw;
+        a.eq   += m.t.x[0][(jm - 1) / 2][0] * T0 - prev[(size_t)((jm - 1) / 2) * km];
+        a.np   += m.t.x[0][0][0] * T0 - prev[0];
+        if (mx > a.maxabs) a.maxabs = mx;
+        a.calls++;
+        for (int j = 0; j < jm; j++) for (int k = 0; k < km; k++) prev[(size_t)j * km + k] = m.t.x[0][j][k] * T0;
+    }
+    if (std::string(stage) == "end of iteration" && (iter_n % m.diagnosticStride() == 0 || iter_n == nm)) {
+        double tm = 0.0, te = 0.0, tp = 0.0;
+        printf("      [ground probe] iter %d: change of t at i = 0 per stage, summed over the run [K]\n", iter_n);
+        printf("      [ground probe] %-34s %12s %12s %12s %12s %6s\n", "stage", "mean(coslat)", "equator", "90N", "max|1 call|", "calls");
+        for (const std::string& key : order) {
+            const Acc& a = acc[key];
+            tm += a.mean; te += a.eq; tp += a.np;
+            printf("      [ground probe] %-34s %12.5f %12.5f %12.5f %12.3e %6ld\n", key.c_str(), a.mean, a.eq, a.np, a.maxabs, a.calls);
+        }
+        printf("      [ground probe] %-34s %12.5f %12.5f %12.5f\n", "TOTAL", tm, te, tp);
+        fflush(stdout);
+    }
+}
+
 static double skinTargetFromFlux(double F_net, double sigma)
 {
     // Default 1. Set ATM_SKIN_GREY=0 for the legacy sigma*T^4 = F behaviour.
@@ -1656,6 +1714,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
 
     for(iter_n = iter_start; iter_n <= nm; iter_n++){
         print_loop_3D_headings();
+        groundProbe(*this, "start of iteration (from previous)", iter_n, nm);
 
         // Inviscid spin-up: zero diffusion for the first `inviscid_spinup_iters`
         // cumulative iterations, then ramp linearly to full over `inviscid_ramp_iters`.
@@ -1710,6 +1769,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
         constexpr int pressure_stride = 4;   // was 2
         if(iter_n % pressure_stride == 0){
             PressureSolverAtm(*this).run();
+            groundProbe(*this, "PressureSolverAtm", iter_n, nm);
         }
 
 
@@ -1771,6 +1831,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
 
                 iceCensusFn(*this, "A0 entering moist block, pre SaturationAdjustment");
                 SaturationAdjustment(*this).run();                      // based on the initial distribution, recomputation of the cloud water and cloud ice formation in case of saturated water vapour detected
+                groundProbe(*this, "SaturationAdjustment", iter_n, nm);
 
                 // Sampled HERE as well as after the ice scheme, because this is the state the
                 // ice gates actually see: the scheme reads c and q_Ice on the next line but one.
@@ -1785,6 +1846,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
                 // branch) run away to 53 K and crash the barometric formula. Mirror the scalar
                 // treatment on t to close the asymmetry. See [[project_upper_velocity_secular_growth]].
                 damp_wiggles_t(t, i_topography);   // ATM_T_DAMP_GROUND: the ground row is not in the vertical pass
+                groundProbe(*this, "damp_wiggles_t (moist block)", iter_n, nm);
                 AtomUtils::damp_wiggles(ice,   &i_topography, true, true, true);
                 AtomUtils::damp_wiggles(c,     &i_topography, true, true, true);
                 AtomUtils::damp_wiggles(cloud, &i_topography, true, true, true);
@@ -1805,10 +1867,12 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
                 }
 
                 iceCensusFn(*this, "A2 post ice scheme, pre MoistConvection");
+                groundProbe(*this, "ice scheme", iter_n, nm);
                 AtomUtils::damp_wiggles(P_rain, &i_topography, true, true, true);
                 AtomUtils::damp_wiggles(P_snow, &i_topography, true, true, true);
 
                 convectionStep(*this, iter_n);                          // ATM_CONV_SCHEME: moist adjustment (default) or Tiedtke
+                groundProbe(*this, "convectionStep", iter_n, nm);
 
                 AtomUtils::damp_wiggles(P_conv, &i_topography, true, true, true);
                 AtomUtils::damp_wiggles(E_u,    &i_topography, true, true, true);
@@ -2076,6 +2140,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
                     }
                 }
                 iceCensusFn(*this, "B1 leaving moist block, post cloud_cap clamp");
+                groundProbe(*this, "rest of moist block", iter_n, nm);
             }  // moist_phys_active
 
             // ATHAD: water vapour's physical CEILING, enforced EVERY iteration.
@@ -2150,13 +2215,16 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
                     std::cout << "      AGCM: ATM_PROGNOSTIC_T = 1: temperature prognostic above the ground; "
                                  "ConvectiveAdjustment holds the lapse rate" << std::endl; }
                 ConvectiveAdjustment(*this).run();
+            groundProbe(*this, "ConvectiveAdjustment", iter_n, nm);
             }
             ThermoAtm(*this).densities(false, true);
+            groundProbe(*this, "densities", iter_n, nm);
             ThermoAtm(*this).forces();
             ThermoAtm(*this).standAtm_DewPoint_HumidRel();              // International Standard Atmosphere temperature profile, dew point temperature, relative humidity profile
             ThermoAtm(*this).waterVapourEvaporation();                  // correction of surface water vapour by evaporation
             ThermoAtm(*this).latentSensibleHeat();                      // latent and sensible heat
             ThermoAtm(*this).vegetationLand();                          // vegetation on land
+            groundProbe(*this, "forces .. vegetationLand", iter_n, nm);
 
             if(turb_model != "laminar" && !inviscid_phase) {
                 TurbulenceAtm(*this).run();                             // update turbulence sources (skipped in laminar mode / inviscid spin-up)
@@ -2174,12 +2242,17 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
 
         if(iter_n % momentum_stride == 0){
             BC_Atm(*this).bcRadius();                                   // extrapolation in i-direction alomg grid boundaries
+            groundProbe(*this, "bcRadius", iter_n, nm);
             if(turb_model != "laminar") TurbulenceAtm(*this).apply_wall_bc();  // reassert ω_wall at i=0 after bcRadius cubic extrapolation
             BC_Atm(*this).bcTheta();                                    // extrapolation in j-direction alomg grid boundaries
+            groundProbe(*this, "bcTheta", iter_n, nm);
             BC_Atm(*this).bcPhi();                                      // extrapolation in k-direction alomg grid boundaries
+            groundProbe(*this, "bcPhi", iter_n, nm);
 
             BC_Atm(*this).bcScalarSurfSur();                            // scalar variable at surfaces extrapolated by von Neumann
+            groundProbe(*this, "bcScalarSurfSur", iter_n, nm);
             BC_Atm(*this).bcSolidGround();                              // values inside mountains
+            groundProbe(*this, "bcSolidGround", iter_n, nm);
 
             // ATHAD: text diagnostics on their own cadence — every 10 iterations for a
             // short run, every 100 for a long one. The equatorial profile shows the
@@ -2259,6 +2332,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
         // solveRungeKutta_Atmosphere / RHS_Atm.cpp path was dropped — inviscid is now an
         // independent switch (diffusion_ramp), decoupled from the turbulence selection.
         solveRungeKutta_Atmosphere_Turb();
+        groundProbe(*this, "RK4", iter_n, nm);
         ubudget_capture = false;
         vbudget_capture = false;
         wbudget_capture = false;
@@ -2343,6 +2417,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
         AtomUtils::orographic_radial_shapiro_filter(c,     i_topography, /*steep=*/2, /*n_layers_above=*/10, /*passes=*/2);
         AtomUtils::orographic_radial_shapiro_filter(cloud, i_topography, /*steep=*/2, /*n_layers_above=*/10, /*passes=*/2);
         AtomUtils::orographic_radial_shapiro_filter(ice,   i_topography, /*steep=*/2, /*n_layers_above=*/10, /*passes=*/2);
+        groundProbe(*this, "filters (polar, orographic, radial)", iter_n, nm);
         // ==============================================================================================
 
         // Soft steep-massif field smoothing (2026-06-10, user request). The init-time terrain
@@ -2394,10 +2469,12 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
         AtomUtils::coastal_velocity_sponge(u, i_topography, 3.0, 1.0, 12);
         AtomUtils::coastal_velocity_sponge(v, i_topography, 3.0, 1.0, 12);
         AtomUtils::coastal_velocity_sponge(w, i_topography, 3.0, 1.0, 12);
+        groundProbe(*this, "steep-massif smoothing, sponge", iter_n, nm);
 
         UtilsAtm(*this).findResiduumAtm();
 
         UtilsAtm(*this).storeIntermediateData3D(1.0);
+        groundProbe(*this, "residuum, storeIntermediate", iter_n, nm);
 
         // Interactive radiation, per mode: (A) re-solve MLR on the current field to refresh the
         // t_eq relaxation target every teq_refresh_stride iters; (B) apply MLR as a direct
@@ -2407,6 +2484,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
             refresh_radiative_teq();                            // A: refresh MLR -> t_eq target
         else if (radiation_mode == 2) {
             apply_radiative_heating();                          // B: MLR direct heating on T
+            groundProbe(*this, "apply_radiative_heating (MLR+blend+couple)", iter_n, nm);
             // ATM_PROGNOSTIC_T=1 (fix (1), 2026-11-26): the RK step builds the next t from tn, which
             // storeIntermediateData3D() copied just BEFORE this heating, so every interior level lost the
             // radiative change each iteration (traced: level im-2 back to ~221 K after every RK step) and only
@@ -2425,6 +2503,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
             // energy-balance value it implies; densities() picks the new value up on the
             // next iteration when it re-imposes the isothermal top.
             updateSkinTemperature(iter_n % diagnosticStride() == 0);
+            groundProbe(*this, "updateSkinTemperature", iter_n, nm);
         }
         else if (radiation_mode == 4 && iter_n % teq_refresh_stride == 0)
             refresh_radiation_diag();                           // 4: refresh radiation.x diag (t unchanged)
@@ -2437,6 +2516,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
         }
 
         ThermoAtm(*this).printDataAtm();
+        groundProbe(*this, "end of iteration", iter_n, nm);
 
         // Convergence monitor: sample the slow integral metrics and report secular drift.
         if(conv_stride > 0 && total_iter_count > 0 && total_iter_count % conv_stride == 0){

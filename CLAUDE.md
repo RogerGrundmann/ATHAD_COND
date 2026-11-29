@@ -529,6 +529,24 @@ should be re-examined.
   one slice ever runs.
 
 
+## `ATM_GROUND_PROBE=1` and `ATM_CONV_ADJ_GROUND` -- the convective adjustment leaves the ground row alone (2026-11-29), DEFAULT 1, =0 restores
+
+**Where the convective adjustment runs (`ATM_PROGNOSTIC_T=1`), every number in this file from before it belongs to the old
+branch.** Ports of ATHAD `10fdd0b` / `1e590bf` and ATHAD_PERID `876a240`. Register row HAD-SURF-BC.
+`ATM_GROUND_PROBE=1` (print-only, default 0; `cAtmosphereModel.cpp`, `groundProbe()`) sums, per named stage of the time loop,
+the change of `t` at i = 0 (cos-lat mean, equator k = 0, 90N k = 0). `ConvectiveAdjustment.h` started its column at
+`i0 = 0`, mixing the ground row into the first air segment; it now starts at `i0 = i_topography + 1`, and that layer's lower
+face is the ground.
+
+**Measured** (python/caground_2026-11-29; 100 it from scratch, `ATM_PROGNOSTIC_T=1 ATM_SFC_COUPLE=1 ATM_SFC_ACCEL=1e4`,
+9 threads each, 20 min): **this tree is the mild case.** Before the fix the ground row moved -0.014 K over the run, the
+adjustment's share only -0.0004 K -- but the adjustment mixed in just 1444 of 65 341 columns (the rows next to the poles,
+-0.92 K at 90N) and every one of those mixings involved the ground row: after the fix it adjusts **0 columns** and its
+share is 0, the ground row's total unchanged (-0.014 K: the horizontal `damp_wiggles_t` passes -0.028 K, the coupled balance
++0.015 K). So the only instability it ever found here was the ground itself. (ATHAD: -1.79 of -1.91 K; ATHAD_PERID: -1.67 of
+-1.68 K.) **Byte check** (2 it from scratch, 2 threads, every writer at 2): `=0` against the binary before the knob 16 / 16
+identical; the default also 16 / 16 -- on the prescribed default branch the adjustment does not reach the ground in 2 it.
+
 ## `ATM_PROGNOSTIC_T` and `ATM_CONV_ADJ_MOIST` (ported from ATHAD 2026-11-26, default 0)
 
 User: "port ATM_PROGNOSTIC_T to ATHAD_PERID and COND", with the moist option. **Default: the temperature is
