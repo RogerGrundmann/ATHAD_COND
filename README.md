@@ -2,7 +2,7 @@
 
 **The Hadean atmosphere after condensation.**
 
-<p align="center"><img src="https://raw.githubusercontent.com/RogerGrundmann/ATHAD_COND/ATHAD_COND/doc/ATHAD_COND_cutaway.png" width="720" alt="ATHAD_COND: a cutaway of the atmosphere"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/RogerGrundmann/ATHAD_COND/ATHAD_COND/doc/ATHAD_COND_cutaway.png?v=20261129" width="720" alt="ATHAD_COND: a cutaway of the atmosphere"></p>
 
 <p align="center"><sub>A wedge cut out of the planet: the two cut faces show the temperature of the CO₂ atmosphere over the hot sea (228–237 °C at the surface, −52 °C at the top), the overturning cells (white / green: the two senses of rotation of the meridional streamfunction) and the deep cloud column (white condensate contours). The lowest 95 km of the 120 km shell, exaggerated 20× in height. The outer surface is the cloudview colour: the condensate column above the ground, scaled between this file's 2nd and 98th percentile (so small differences look strong, and the three globes are not on one scale), mixed from a dark sea toward white; a recipe, not radiative transfer. Iteration 500 of the default 1000-iteration run of 2026-11-27; the profile is prescribed on the default branch, so this is not a converged climate. Drawn with <code>python/cutaway3d.py --cloudview</code> in <a href="https://github.com/RogerGrundmann/ATHAD">ATHAD</a>.</sub></p>
 
@@ -14,7 +14,7 @@
 | **ATHAD_COND** (this repo) | after the steam rained out | CO₂-dominated, 27–100 bar | liquid sea at 230–250 °C |
 | [ATHAD_PERID](https://github.com/RogerGrundmann/ATHAD_PERID) | after a peridotitic magma ocean solidified | CO₂-dominated, 5–20 bar | ocean at 20–150 °C |
 
-<p align="center"><img src="https://raw.githubusercontent.com/RogerGrundmann/ATHAD_COND/ATHAD_COND/doc/family_phase.png" width="720" alt="The three Hadean epochs on water's phase diagram"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/RogerGrundmann/ATHAD_COND/ATHAD_COND/doc/family_phase.png?v=20261129" width="720" alt="The three Hadean epochs on water's phase diagram"></p>
 
 <p align="center"><sub>The three epochs on water's phase diagram: the equatorial column of each model (solid: water-vapour partial pressure; dashed: total pressure) against the IAPWS saturation and sublimation curves. Filled marker: the ground; open marker: the lowest condensing level. Iteration 500 of each model's default 1000-iteration run of 2026-11-27, whose profile is prescribed on the default branch -- not a converged climate. Drawn with <code>python/family_phase.py</code> in <a href="https://github.com/RogerGrundmann/ATHAD">ATHAD</a>.</sub></p>
 
