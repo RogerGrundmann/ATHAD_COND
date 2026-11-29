@@ -46,14 +46,18 @@
 // 100 iterations. With 1 the horizontal passes are unchanged (ground row included) and the vertical pass
 // starts one row higher, so level i_topography+1 is the clamped floor and the ground is not touched.
 // Same k, j, i order as the single call.
+// ATM_T_DAMP_GROUND = 2 (DEFAULT since 2026-11-29): the ground row is out of the horizontal passes as well -- they get
+// the same first-air-row floor as the vertical one, and damp_wiggles skips rows below its floor, so every air row is
+// filtered exactly as before and the ground row is not touched at all. Measured with ATM_GROUND_PROBE (100 it, the
+// coupled ground): the horizontal passes were the last writer of the ground row besides its own balance -- ATHAD
+// -0.14 K, ATHAD_PERID -0.025 K, ATHAD_COND -0.028 K. =1 is the 2026-11-28 branch (vertical pass only), =0 the original.
 static void damp_wiggles_t(Array& t, const std::vector<std::vector<int>>& i_topography)
 {
-    static const bool keep_ground = [](){ const char* e = getenv("ATM_T_DAMP_GROUND");
-                                          return !(e && atoi(e) == 0); }();
-    if (!keep_ground) { AtomUtils::damp_wiggles(t, &i_topography, true, true, true); return; }
-    AtomUtils::damp_wiggles(t, &i_topography, false, true, true);
+    static const int mode = [](){ const char* e = getenv("ATM_T_DAMP_GROUND"); return e ? atoi(e) : 2; }();
+    if (mode == 0) { AtomUtils::damp_wiggles(t, &i_topography, true, true, true); return; }
     std::vector<std::vector<int>> i_air(i_topography);
     for (auto& row : i_air) for (auto& v : row) v += 1;
+    AtomUtils::damp_wiggles(t, (mode >= 2) ? &i_air : &i_topography, false, true, true);
     AtomUtils::damp_wiggles(t, &i_air, true, false, false);
 }
 

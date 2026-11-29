@@ -640,7 +640,16 @@ First reading on this model (iteration 1, default config): net -19 W/m2 at the p
 On ATHAD_PERID it traced the run_1000 cooling of the ground to the moist block's radial `damp_wiggles(t)` at the
 ground row (T0 += (T1 - T0)/4 per moist step); the fix is `ATM_T_DAMP_GROUND` (below, default 1 since `5d11a36`).
 
-## `ATM_T_DAMP_GROUND` -- the vertical Shapiro pass on t leaves the ground row alone (`5d11a36`, 2026-11-28), DEFAULT 1, =0 restores
+## `ATM_T_DAMP_GROUND` -- the vertical Shapiro pass on t leaves the ground row alone (`5d11a36`, 2026-11-28), DEFAULT 2 since 2026-11-29 (=1, =0 restore)
+
+**`ATM_T_DAMP_GROUND=2` (DEFAULT since 2026-11-29; `=1` is the vertical-pass-only branch below, `=0` the original):
+the ground row is out of the HORIZONTAL passes too.** They get the same first-air-row floor as the vertical pass, and
+`damp_wiggles` skips rows below its floor, so every air row is filtered exactly as before and the ground row is not
+touched. **Every number in this file from before it belongs to the old branch.** Byte check (python/tdamp2_2026-11-29,
+2 it from scratch, 2 threads, every writer at 2): `=1` against the binary before 16 / 16 output files identical, the new
+default 1 / 16. Ground probe on the new default (`ATM_GROUND_PROBE=1`, 100 it, ATM_PROGNOSTIC_T=1 ATM_SFC_COUPLE=1 ATM_SFC_ACCEL=1e4, 25 min at 8 threads): the ground row's change over
+the run -0.014 K -> **+0.014 K**, the smoothing passes and the convective adjustment exactly 0 -- what is left is the ground's
+own surface balance; `bcTheta`'s pole-row copy also fell to ~0, the row next to the pole no longer being smoothed apart.
 
 **This changes the default: every number in this file from before `5d11a36` belongs to the old branch.**
 Same change as ATHAD `c27ae39`. `cAtmosphereModel.cpp`, helper `damp_wiggles_t`, at both `damp_wiggles(t)` sites
