@@ -665,6 +665,27 @@ the 13 are the radial / zonal / longitudinal slices, the transfer and plot files
 identical; HEAD at the default against the same binary 1 / 13, so the check sees the knob. Measured on ATHAD_PERID (-1.30 K pole / -1.36 K equator per moist step, the column falling 4.5 K per 100
 iterations); **not measured on this model**.
 
+## `ATM_PS_FIXED` -- the column anchored to p_0, not to the surface temperature (2026-11-30), default 0 = off, =1 anchors
+
+`ThermoAtm.h`, `densities()`, the surface anchor of the hydrostatic integration, ported from ATHAD_PERID `7b41725`
+(default 1 THERE; ATHAD has `p_prev = m.p_0` since its item 19). Unset: `p_prev = 1e-2 r_air R_mix T_s`, so the surface
+pressure, and with it the column's air mass, follows the ground temperature. =1: `p_prev = p_0` (60 000 hPa) everywhere.
+Register row COND-PS-ANCHOR; the default is the user's decision. It also changes the STARTING state: by the formula the
+old anchor gives the 503 K poles 58.8 bar and a cos-lat mean of 59.78 bar (0.37 % below p_0); =1 gives 60 everywhere.
+
+**Byte check** (python/psfix_2026-11-30, 2 it from scratch, 4 threads, every writer at 2; `bin_old` built from the
+tree before the knob): unset 16 / 16 output files identical, =1 1 / 16 (the control).
+**The pair** (same directory, 20 it from scratch, 24 threads, default Newton ground, AGNI running on one core; A0 = 0, A1 = 1,
+213 / 212 s), off -> on at iteration 20:
+- column air mass drift **+0.3715 % -> +0.0191 %**; equatorial surface pressure 60.319 -> 60.010 bar (surface 515.8 / 515.7 K);
+- water against FROZEN weights (post-moist) drifts MORE, +0.0651 % -> +0.2956 %, with level 0 now the largest term. Not explained;
+- OLR 174.70 -> 186.83 W/m2 at iteration 10 and **172.32 -> 194.31 W/m2 (+12.8 %)** at 20; photosphere 65.0 km / 259.6 K ->
+  64.3 km / 260.6 K. Far above ATHAD's 0.5 % guide (no repeat run was made here), and NOT attributed: the arms start from
+  different columns and 20 iterations is a spin-up transient. No limit is claimed.
+The min / max block in these logs is the INITIAL state (checkpoint 1000), not iteration 20: quote nothing from it.
+The default run_1000's -0.41 % air-mass drift (11-27) is a different, longer run and is NOT attributed by this pair;
+-0.39 % of it was already there at its first print after the start.
+
 ## `ATM_SFC_COUPLE` -- the ground with a heat capacity against the actual level-1 air (`fc5e5ee`, 2026-11-28), default 0 = off
 
 Same change as ATHAD `f9e9e5a`. `MultiLayerRadiation.h` (`sfc_couple_on`) and `apply_radiative_heating` in

@@ -1552,7 +1552,12 @@ public:
                 // Surface anchor. The floor guards against a transient cold surface making
                 // the integration meaningless; 180 K is far below anything physical here.
                 double T_prev = std::max(180.0, m.t.x[0][j][k] * m.t_0);
-                double p_prev = p_sl_factor * T_prev;                   // [hPa]
+                // ATM_PS_FIXED (default 0 = the anchor above, r_air R_mix T_s; =1 anchors to the constant p_0; register
+                // row COND-PS-ANCHOR). Ported from ATHAD_PERID 7b41725 (default 1 there; ATHAD has p_prev = m.p_0
+                // since its item 19). The surface pressure of an atmosphere is the weight of the air above it;
+                // anchored to T_s, the column's air mass follows the ground temperature.
+                static const bool ps_fixed = [](){ const char* e = getenv("ATM_PS_FIXED"); return e && atoi(e) != 0; }();
+                double p_prev = ps_fixed ? m.p_0 : p_sl_factor * T_prev;   // [hPa]
                 double q_sat_min = 1.0;                                 // cold trap, set_water only
 
                 for (int i = 0; i < m.im; i++) {
