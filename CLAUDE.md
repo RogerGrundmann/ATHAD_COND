@@ -529,6 +529,34 @@ should be re-examined.
   one slice ever runs.
 
 
+## Ported from ATHAD_PERID 2026-12-02: its default-on moist fixes and its water probes (the user's instruction, "port groups 1 and 2")
+
+**This changes the defaults: every number in this file from before it belongs to the old branch.** All knobs below were written and
+measured in ATHAD_PERID (12.5 bar, 85 C sea); **none is measured here yet** beyond the byte check. Group 3 of that tree (`ATM_RK_MOIST_BASE`,
+`ATM_MOIST_SMOOTH`, the `*_NO_MERID` knobs, `ATM_RATE_SCALE`) is NOT ported: its decisions are open there. `ATM_SAT_PHASE_RULE` stays out.
+
+**Group 1, default 1 (`=0` restores each):**
+- `ATM_MOIST_CLOUDY` (`ThermoAtm.h`, densities): a level whose vapour + cloud + ice reach q_sat counts as saturated for the lapse of the
+  layer above, not only vapour >= 0.99 q_sat. With `ATM_C_DAMP_GROUND` (the smoothing of c puts the ground row back) and `ATM_SAT_KEEP_GROUND`
+  (clampAndFade leaves the ground row's T alone): register row PERID-FIRST-LAYER, the three only together. The 0.99 test stays an on/off
+  switch in time (ATHAD_PERID T5, it 690: one level drying below 0.99 cooled 10-15 km by 2.7 K in one step).
+- `ATM_TRAP_BORDER` (densities, set-up sweep): the cold-trap limit where the adiabat crosses t_skin, not at the first level at t_skin.
+- `ATM_SAT_KEEP_COLD` (SaturationAdjustment): no cold fade (alpha(T), 0.047 at 221 K) and no cloud = ice = 0 below t_00; both deleted water.
+- `ATM_PRECIP_DIMENSIONAL` (existed here, default was 0): the rain flux is not normalised a second time by its surface value. Its own comment
+  measured this tree's accretion 12x over S_max with it off.
+- `ATM_MELT_LIMIT`, `ATM_SNOW_MELT_ICON` (ThreeCatIceScheme): melting limited by the falling snow / graupel and taken out of the flux;
+  snow above 0 C as in ICON. `ATM_PRECIP_PROBE` keeps THIS tree's default 0 (PERID's 1 rests on its level 23 never raining).
+
+**Group 2, print-only, default 0:** `ATM_CLOUD_PROBE` (+ `_I`, `_J`, `_K`; T, vapour, cloud, ice and c/q_sat per stage of groundProbe()),
+`ATM_RATE_PROBE` (+ `_I`, `_J`; every ice-scheme rate before S_max), `ATM_MOIST_BUDGET` (the total water per part of the moist block, frozen
+weights; PERID's moistSmooth copy is not ported), `ATM_RK_CLIP_DIAG` (water the RK4 zero floors create), `ATM_WATER_PROBE` (the water budget
+either side of waterVapourEvaporation). The `[precip cap]` line (rain cut off at P_max_flux, lost to the budget) is printed every ice-scheme call.
+
+**Byte check** (python/port_2026-12-02, 2 it from scratch, 4 threads, every writer at 2; bin_old = a9708c6): the eight group-1 knobs =0
+16 / 16 output files identical; the same with every probe on 16 / 16; the new defaults 1 / 16 (control). The logs differ only in timings and
+in the "rain fall found" cell, a tie on the 259.2 mm/d cap picked by thread order. No compiler warning added. Open: a measurement of the new
+defaults here (PERID's X3 / S4 equivalent).
+
 ## `ATM_GROUND_PROBE=1` and `ATM_CONV_ADJ_GROUND` -- the convective adjustment leaves the ground row alone (2026-11-29), DEFAULT 1, =0 restores
 
 **Where the convective adjustment runs (`ATM_PROGNOSTIC_T=1`), every number in this file from before it belongs to the old

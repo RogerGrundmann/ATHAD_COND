@@ -51,6 +51,14 @@ void cAtmosphereModel::solveRungeKutta_Atmosphere_Turb(){
     const double half_dt  = 0.5 * dt;
     const double dt_sixth = dt / 6.0;
 
+    // ATM_RK_CLIP_DIAG=1 (print-only, default 0; ported 2026-12-02 from ATHAD_PERID ba7ef5e) -- THE WATER RK4 CREATES: the final
+    // update sets negative c, cloud, ice and gr to zero, which adds that water with no counterpart. Cos-lat mean, mm of column
+    // water, per iteration and summed.
+    static const bool clip_diag = [](){ const char* e = getenv("ATM_RK_CLIP_DIAG"); return e && atoi(e) != 0; }();
+    static double clip_cum[4] = {0.0, 0.0, 0.0, 0.0};
+    double clip_now[4] = {0.0, 0.0, 0.0, 0.0};
+    long   clip_n[4]   = {0, 0, 0, 0};
+
     // Velocity caps removed (see RungeKutta_Atm.cpp note).  Multi-sweep
     // PressureSolverAtm is the structural fix; the caps were breaking mass
     // conservation by clipping the velocity at the same time the projection was
@@ -259,11 +267,36 @@ void cAtmosphereModel::solveRungeKutta_Atmosphere_Turb(){
                 cloud.x[i][j][k] = std::max(0.0, cldn_ijk + (kcl1  + 2.0*kcl2  + 2.0*kcl3  + kcl4)  * dt_sixth);
                 ice.x[i][j][k]   = std::max(0.0, icen_ijk + (ki1   + 2.0*ki2   + 2.0*ki3   + ki4)   * dt_sixth);
                 gr.x[i][j][k]    = std::max(0.0, grn_ijk  + (kg1   + 2.0*kg2   + 2.0*kg3   + kg4)   * dt_sixth);
+                if (clip_diag && i < im - 1) {
+                    const double raw[4] = { cn_ijk   + (kc1  + 2.0*kc2  + 2.0*kc3  + kc4)  * dt_sixth,
+                                            cldn_ijk + (kcl1 + 2.0*kcl2 + 2.0*kcl3 + kcl4) * dt_sixth,
+                                            icen_ijk + (ki1  + 2.0*ki2  + 2.0*ki3  + ki4)  * dt_sixth,
+                                            grn_ijk  + (kg1  + 2.0*kg2  + 2.0*kg3  + kg4)  * dt_sixth };
+                    const double wm = std::cos((j / (double)(jm - 1) - 0.5) * M_PI) * r_humid.x[i][j][k]
+                                    * (get_layer_height(i+1) - get_layer_height(i));
+                    for (int n = 0; n < 4; n++)
+                        if (raw[n] < 0.0) {
+                            const double add = -raw[n] * wm;
+                            #pragma omp atomic
+                            clip_now[n] += add;
+                            #pragma omp atomic
+                            clip_n[n]++;
+                        }
+                }
                 co2.x[i][j][k]   = co2n_ijk + (kco1  + 2.0*kco2  + 2.0*kco3  + kco4)  * dt_sixth;
                 tke.x[i][j][k]   = safe_clamp(tken_ijk + (ktke1 + 2.0*ktke2 + 2.0*ktke3 + ktke4) * dt_sixth, 0.0, tke_max_nd);
                 dis.x[i][j][k]   = std::max(1.0e-10, disn_ijk + (kdis1 + 2.0*kdis2 + 2.0*kdis3 + kdis4) * dt_sixth);
             }
         }
+    }
+
+    if (clip_diag) {
+        double w = 0.0;
+        for (int j = 0; j < jm; j++) w += std::cos((j / (double)(jm - 1) - 0.5) * M_PI) * km;
+        for (int n = 0; n < 4; n++) { clip_now[n] /= w; clip_cum[n] += clip_now[n]; }
+        printf("      [rk clip] iter %d, water created by the zero floors [mm, cos-lat mean] (cells), then the sum so far:  c %.3e (%ld)  cloud %.3e (%ld)  ice %.3e (%ld)  gr %.3e (%ld)  |  %.3e  %.3e  %.3e  %.3e\n",
+               iter_n, clip_now[0], clip_n[0], clip_now[1], clip_n[1], clip_now[2], clip_n[2], clip_now[3], clip_n[3],
+               clip_cum[0], clip_cum[1], clip_cum[2], clip_cum[3]);
     }
 
     auto end = std::chrono::high_resolution_clock::now();

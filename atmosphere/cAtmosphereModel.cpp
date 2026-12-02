@@ -61,6 +61,24 @@ static void damp_wiggles_t(Array& t, const std::vector<std::vector<int>>& i_topo
     AtomUtils::damp_wiggles(t, &i_air, true, false, false);
 }
 
+// ATM_C_DAMP_GROUND (DEFAULT 1: the ground row keeps its water; =0 restores the old single call; ported from ATHAD_PERID 792e490 /
+// b9a3d8a, register row PERID-FIRST-LAYER; use it only together with ATM_MOIST_CLOUDY and ATM_SAT_KEEP_GROUND: alone it is worse
+// than off, measured in ATHAD_PERID). The smoothing of c (set-up and moist block) pulls the ground row a quarter of the way to
+// level 1, c(0) = (3 c0 + c1) / 4, which puts the saturated air over the sea just under the 0.99 that densities() needs for its
+// moist branch, so the first layer turns dry. With 1 the call is made as before and the ground row is put back afterwards: every
+// air row gets exactly the same filter from the same input.
+static void damp_wiggles_c(Array& c, const std::vector<std::vector<int>>& i_topography)
+{
+    static const bool keep = [](){ const char* e = getenv("ATM_C_DAMP_GROUND"); return !e || atoi(e) != 0; }();
+    if (!keep) { AtomUtils::damp_wiggles(c, &i_topography, true, true, true); return; }
+    std::vector<double> ground((size_t)c.jm * c.km);
+    for (int j = 0; j < c.jm; j++)
+        for (int k = 0; k < c.km; k++) ground[(size_t)j * c.km + k] = c.x[i_topography[j][k]][j][k];
+    AtomUtils::damp_wiggles(c, &i_topography, true, true, true);
+    for (int j = 0; j < c.jm; j++)
+        for (int k = 0; k < c.km; k++) c.x[i_topography[j][k]][j][k] = ground[(size_t)j * c.km + k];
+}
+
 
 using namespace std;
 using namespace tinyxml2;
@@ -468,6 +486,171 @@ static void iceCensusFn(cAtmosphereModel& m, const char* where)
 // before quoting a number.
 //
 // Default ON, matching ATHAD. ATM_SKIN_GREY=0 restores the old behaviour for A/B.
+// ATM_CLOUD_PROBE=1 (print-only, default 0; ported 2026-12-02 from ATHAD_PERID 1675dc1 .. 063ecbd) -- WHAT TURNS VAPOUR INTO CLOUD
+// (written there for register row PERID-SUBSAT-CLOUD).
+// The lower levels fall below saturation while holding cloud that should evaporate. At every stage of groundProbe() (plus
+// two of its own) this takes the mean round the equator (j = (jm-1)/2, k = 1..km-2, off the k = 0 seam) of T, vapour,
+// cloud water and ice at levels 1-8, and sums per stage the change since the previous stage. The chain is continuous, so
+// the stage sums add up to each level's total change since the first call. Also kept: the state AFTER each stage in the
+// printing iteration, with the mean of c / q_sat(T, p) there, i.e. the saturation THAT stage leaves behind. Printed at
+// iterations 1-3, at the diagnostic stride and at the last iteration. ATM_CLOUD_PROBE_I=<i> (default 1): the first of the
+// 8 levels. ATM_CLOUD_PROBE_J=<j,j,..> (default: the equator row): the rows (j = 0 is 90 N), one block each. Reads only.
+// ATM_CLOUD_PROBE_K=<k> (2026-12-02, register row PERID-POLAR-ICE): one longitude column k instead of the mean over k = 1..km-2.
+// That mean includes k = 1 and km-2, which carry the longitude seam's values: at 86 N, 14.6 km, it 40 their ice is ~7000x the
+// interior's, enough to dominate the mean. Unset: the mean, as before.
+static void cloudProbe(cAtmosphereModel& m, const char* stage, int iter_n, int nm)
+{
+    static const bool on = [](){ const char* e = getenv("ATM_CLOUD_PROBE"); return e && atoi(e) != 0; }();
+    if (!on) return;
+    static const int L0 = [](){ const char* e = getenv("ATM_CLOUD_PROBE_I"); const int v = e ? atoi(e) : 1; return v > 0 ? v : 1; }();
+    const int NL = 8, NF = 4;                                           // fields: T [K], c, cloud, ice [g/kg]
+    struct Acc { double d[8][4] = {}; double st[8][5] = {}; long calls = 0; };
+    struct Row { int j = 0; double prev[8][4] = {}; bool have_prev = false; std::vector<std::string> order; std::map<std::string, Acc> acc; };
+    static std::vector<Row> rows = [&m](){
+        std::vector<Row> r;
+        if (const char* e = getenv("ATM_CLOUD_PROBE_J"))
+            for (const char* c = e; *c; ) {
+                char* end = nullptr; const long v = strtol(c, &end, 10);
+                if (end == c) { c++; continue; }
+                if (v >= 1 && v < m.jm - 1) { Row x; x.j = (int)v; r.push_back(x); }
+                c = end;
+            }
+        if (r.empty()) { Row x; x.j = (m.jm - 1) / 2; r.push_back(x); }
+        return r; }();
+    static const bool named = getenv("ATM_CLOUD_PROBE_J") != nullptr;
+    static const int K1 = [&m](){ const char* e = getenv("ATM_CLOUD_PROBE_K"); if (!e) return -1;
+        const int v = atoi(e); return (v >= 0 && v < m.km) ? v : -1; }();
+    if (m.im < L0 + NL + 1) return;
+    for (Row& R : rows) {
+    const int j = R.j;
+    char where[48];
+    if (K1 >= 0) snprintf(where, sizeof(where), "j = %d, k = %d", j, K1);
+    else         snprintf(where, sizeof(where), named ? "j = %d mean" : "equator mean", j);
+    double now[8][5] = {};
+    for (int l = 0; l < NL; l++) {
+        const int i = L0 + l; int n = 0;
+        const int k_lo = (K1 >= 0) ? K1 : 1, k_hi = (K1 >= 0) ? K1 + 1 : m.km - 1;
+        for (int k = k_lo; k < k_hi; k++) {
+            const double T = m.t.x[i][j][k] * m.t_0, c = m.c.x[i][j][k];
+            const double qs = SaturationH2O::saturationMassFractionAt(T, m.p_stat.x[i][j][k],
+                                  AtmMixture::M_nonwater(c, m.co2.x[i][j][k], m.m_comp.M_bg));
+            now[l][0] += T;                     now[l][1] += 1e3 * c;
+            now[l][2] += 1e3 * m.cloud.x[i][j][k]; now[l][3] += 1e3 * m.ice.x[i][j][k];
+            now[l][4] += (qs > 0.0) ? c / qs : 0.0;
+            n++;
+        }
+        for (int f = 0; f < 5; f++) now[l][f] /= n;
+    }
+    const std::string key(stage);
+    if (!R.acc.count(key)) R.order.push_back(key);
+    Acc& a = R.acc[key];
+    for (int l = 0; l < NL; l++) {
+        for (int f = 0; f < NF; f++) { if (R.have_prev) a.d[l][f] += now[l][f] - R.prev[l][f]; R.prev[l][f] = now[l][f]; }
+        for (int f = 0; f < 5; f++) a.st[l][f] = now[l][f];
+    }
+    R.have_prev = true; a.calls++;
+    if (key == "end of iteration" && (iter_n <= 3 || iter_n % m.diagnosticStride() == 0 || iter_n == nm)) {
+        for (int l = 0; l < NL; l++) {
+            double tot[4] = {};
+            printf("      [cloud probe] iter %d level %d (%.0f m), %s: change per stage summed since the first call | state after the stage\n",
+                   iter_n, L0 + l, m.get_layer_height(L0 + l), where);
+            printf("      [cloud probe] %-42s %13s %13s %13s %13s | %11s %11s %11s %11s %8s %6s\n", "stage", "dT [K]", "dc [g/kg]",
+                   "dcloud", "dice", "T [K]", "c", "cloud", "ice", "c/qsat", "calls");
+            for (const std::string& kk : R.order) {
+                const Acc& b = R.acc[kk];
+                for (int f = 0; f < NF; f++) tot[f] += b.d[l][f];
+                printf("      [cloud probe] %-42s %13.9f %13.9f %13.9f %13.9f | %11.6f %11.8f %11.8f %11.8f %8.5f %6ld\n", kk.c_str(),
+                       b.d[l][0], b.d[l][1], b.d[l][2], b.d[l][3], b.st[l][0], b.st[l][1], b.st[l][2], b.st[l][3], b.st[l][4], b.calls);
+            }
+            printf("      [cloud probe] %-42s %13.9f %13.9f %13.9f %13.9f |\n", "TOTAL", tot[0], tot[1], tot[2], tot[3]);
+        }
+        fflush(stdout);
+    }
+    }
+}
+
+// ATM_MOIST_BUDGET=1 (print-only, default 0; register row HAD-RK-BASE; ported 2026-12-02 from ATHAD_PERID 0decc29 ff.; its
+// moistSmooth(), which repeats ATHAD_PERID's ATM_MOIST_SMOOTH smoother, is not ported) -- WHICH PART OF THE MOIST BLOCK CHANGES THE TOTAL WATER.
+// The same measure as ThermoAtm::waterBudget()'s "against FROZEN weights": per level the cos-lat mean of max(0, q), weighted by
+// the air mass the level had at the reference (m_air_levels), in % of the reference water (so it compares with the drift).
+// moistBudget() takes it for c, cloud, ice and gr after every part and prints the change per part; the parts are
+// continuous, so they add up to post-RK4 -> post-moist. moistSmooth() repeats a smoother call on a COPY, one direction at a
+// time in damp_wiggles' own order (k, j, i), and keeps what each adds (ATHAD_PERID only). Reads only.
+struct MoistBudget {
+    static bool on(){ static const bool v = [](){ const char* e = getenv("ATM_MOIST_BUDGET"); return e && atoi(e) != 0; }(); return v; }
+    static std::vector<double> levels(const cAtmosphereModel& m, const Array& q){          // % of the reference water, per level
+        std::vector<double> o(m.im, 0.0);
+        double w = 0.0, air = 0.0;
+        for (int j = 0; j < m.jm; j++) w += std::cos((j / (double)(m.jm - 1) - 0.5) * M_PI) * m.km;
+        for (int i = 0; i < m.im; i++) air += m.m_air_levels[i];
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < m.im; i++) {
+            double a = 0.0;
+            for (int j = 0; j < m.jm; j++) {
+                const double cl = std::cos((j / (double)(m.jm - 1) - 0.5) * M_PI);
+                for (int k = 0; k < m.km; k++) a += cl * std::max(0.0, q.x[i][j][k]);
+            }
+            o[i] = 100.0 * (a / w) * m.m_air_levels[i] / air / m.m_q_h2o_fixed_ref;
+        }
+        return o;
+    }
+    static double sum(const std::vector<double>& v){ double a = 0.0; for (double x : v) a += x; return a; }
+};
+// The air rows' water with the CURRENT air masses (cos-lat mean of sum dp q / g, mm), which the frozen weights only approximate.
+static double moistAirMass(const cAtmosphereModel& m)
+{
+    double a = 0.0, w = 0.0;
+    #pragma omp parallel for collapse(2) schedule(static) reduction(+:a,w)
+    for (int j = 0; j < m.jm; j++)
+        for (int k = 0; k < m.km; k++) {
+            const double cl = std::cos((j / (double)(m.jm - 1) - 0.5) * M_PI);
+            w += cl;
+            for (int i = m.i_topography[j][k] + 1; i < m.im; i++) {
+                const double d = (i < m.im - 1) ? m.p_stat.x[i][j][k] - m.p_stat.x[i+1][j][k] : m.p_stat.x[i][j][k];
+                if (d > 0.0) a += cl * d * 100.0 / m.g * (std::max(0.0, m.c.x[i][j][k]) + std::max(0.0, m.cloud.x[i][j][k])
+                                                        + std::max(0.0, m.ice.x[i][j][k]) + std::max(0.0, m.gr.x[i][j][k]));
+            }
+        }
+    return a / w;
+}
+static void moistBudget(cAtmosphereModel& m, const char* stage, int iter_n)
+{
+    if (!MoistBudget::on() || m.m_air_levels.empty() || m.m_q_h2o_fixed_ref <= 0.0) return;
+    static double prev[4], start[4], start_air, start_mm;
+    static bool print = false;
+    const Array* F[4] = { &m.c, &m.cloud, &m.ice, &m.gr };
+    double now[4], air = 0.0;                                           // air: the same without the ground row (bcRadius sets its cloud)
+    for (int n = 0; n < 4; n++) {
+        const std::vector<double> L = MoistBudget::levels(m, *F[n]);
+        now[n] = MoistBudget::sum(L); air += now[n] - L[0];
+    }
+    if (std::string(stage) == "post-RK4") {
+        print = iter_n <= 4 || iter_n % m.diagnosticStride() == 0;
+        if (print) printf("      [moist budget] iter %d, change of the total water per part, %% of the reference water (frozen weights)\n"
+                          "      [moist budget] %-30s %13s %13s %13s %13s %13s\n"
+                          "      [moist budget] %-30s %13.6f %13.6f %13.6f %13.6f %13.6f  (drift %+.6f)\n", iter_n, "part", "c", "cloud", "ice", "gr", "sum",
+                          "post-RK4 (the level itself)", now[0], now[1], now[2], now[3], now[0]+now[1]+now[2]+now[3], now[0]+now[1]+now[2]+now[3]-100.0);
+        if (print) printf("      [moist budget] iter %d, air rows only, post-RK4: %.9f\n", iter_n, air);
+        for (int n = 0; n < 4; n++) prev[n] = start[n] = now[n];
+        start_air = air;
+        if (print) { start_mm = moistAirMass(m); printf("      [moist budget] iter %d, air rows only, current masses, post-RK4: %.9f mm\n", iter_n, start_mm); }
+        return;
+    }
+    if (print) printf("      [moist budget] %-30s %+13.6f %+13.6f %+13.6f %+13.6f %+13.6f\n", stage, now[0]-prev[0], now[1]-prev[1], now[2]-prev[2],
+                      now[3]-prev[3], now[0]+now[1]+now[2]+now[3]-prev[0]-prev[1]-prev[2]-prev[3]);
+    for (int n = 0; n < 4; n++) prev[n] = now[n];
+    if (std::string(stage) == "post-moist" && print)
+        printf("      [moist budget] %-30s %+13.6f %+13.6f %+13.6f %+13.6f %+13.6f  (drift %+.6f)\n", "TOTAL post-RK4 -> post-moist", now[0]-start[0],
+               now[1]-start[1], now[2]-start[2], now[3]-start[3], now[0]+now[1]+now[2]+now[3]-start[0]-start[1]-start[2]-start[3],
+               now[0]+now[1]+now[2]+now[3]-100.0);
+    if (std::string(stage) == "post-moist" && print)
+    {
+        printf("      [moist budget] iter %d, air rows only, post-moist: %.9f (change %+.9f)\n", iter_n, air, air - start_air);
+        const double mm = moistAirMass(m);
+        printf("      [moist budget] iter %d, air rows only, current masses, post-moist: %.9f mm (change %+.3e mm, %+.3e %%)\n", iter_n, mm, mm - start_mm, 100.0 * (mm / start_mm - 1.0));
+    }
+}
+
 // ATM_GROUND_PROBE=1 (print-only, default 0) -- WHAT WRITES THE GROUND ROW (register row HAD-SURF-BC).
 // The coupled ground (ATM_SFC_COUPLE=1, ACCEL 1) can move ~1e-8 K per iteration by its own balance, yet it fell
 // ~2 K over 200 iterations, so something else writes t at i = 0. This snapshots t.x[0][j][k] at named stages of
@@ -477,6 +660,7 @@ static void iceCensusFn(cAtmosphereModel& m, const char* where)
 // the row's total change. Printed at the diagnostic stride and at the last iteration. Reads only.
 static void groundProbe(cAtmosphereModel& m, const char* stage, int iter_n, int nm)
 {
+    cloudProbe(m, stage, iter_n, nm);                                   // ATM_CLOUD_PROBE: the same stages
     static const bool on = [](){ const char* e = getenv("ATM_GROUND_PROBE"); return e && atoi(e) != 0; }();
     if (!on) return;
     struct Acc { double mean = 0.0, eq = 0.0, np = 0.0, maxabs = 0.0; long calls = 0; };
@@ -1166,7 +1350,7 @@ void cAtmosphereModel::RunTimeSlice(int Ma){
 
     SaturationAdjustment(*this).run();                                  // based on the initial distribution, recomputation of the cloud water and cloud ice formation in case of saturated water vapour detected
     AtomUtils::damp_wiggles(ice,   &i_topography, true, true, true);
-    AtomUtils::damp_wiggles(c,     &i_topography, true, true, true);
+    damp_wiggles_c(c, i_topography);   // ATM_C_DAMP_GROUND
     AtomUtils::damp_wiggles(cloud, &i_topography, true, true, true);
 
     ThermoAtm(*this).precipitableWater();
@@ -1226,7 +1410,13 @@ void cAtmosphereModel::RunTimeSlice(int Ma){
     ThermoAtm(*this).densities();
     ThermoAtm(*this).forces();
     ThermoAtm(*this).standAtm_DewPoint_HumidRel();                      // International Standard Atmosphere temperature profile, dew point temperature, relative humidity profile
+    // ATM_WATER_PROBE=1 (default 0, print-only; ported 2026-12-02 from ATHAD_PERID 01e5950): the total-water budget on both
+    // sides of waterVapourEvaporation(), here at set-up (the reference above is taken before it) and in the time loop at the
+    // diagnostic stride.
+    static const bool water_probe = [](){ const char* e = getenv("ATM_WATER_PROBE"); return e && atoi(e) != 0; }();
+    if(water_probe) ThermoAtm(*this).waterBudget(true, "set-up, before waterVapourEvaporation");
     ThermoAtm(*this).waterVapourEvaporation();                          // correction of surface water vapour by evaporation
+    if(water_probe) ThermoAtm(*this).waterBudget(true, "set-up, after waterVapourEvaporation");
     ThermoAtm(*this).latentSensibleHeat();                              // latent and sensible heat
     ThermoAtm(*this).vegetationLand();                                  // vegetation on land
 
@@ -1832,10 +2022,13 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
                 // reports can be ATTRIBUTED: everything before this point is RK4 transport,
                 // everything after it is condensation, the ice scheme and the limiters.
                 ThermoAtm(*this).waterBudget(iter_n % diagnosticStride() == 0, "post-RK4");
+                moistBudget(*this, "post-RK4", iter_n);
 
                 iceCensusFn(*this, "A0 entering moist block, pre SaturationAdjustment");
+                cloudProbe(*this, "before SaturationAdjustment", iter_n, nm);
                 SaturationAdjustment(*this).run();                      // based on the initial distribution, recomputation of the cloud water and cloud ice formation in case of saturated water vapour detected
                 groundProbe(*this, "SaturationAdjustment", iter_n, nm);
+                moistBudget(*this, "SaturationAdjustment", iter_n);
 
                 // Sampled HERE as well as after the ice scheme, because this is the state the
                 // ice gates actually see: the scheme reads c and q_Ice on the next line but one.
@@ -1851,9 +2044,15 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
                 // treatment on t to close the asymmetry. See [[project_upper_velocity_secular_growth]].
                 damp_wiggles_t(t, i_topography);   // ATM_T_DAMP_GROUND: the ground row is not in the vertical pass
                 groundProbe(*this, "damp_wiggles_t (moist block)", iter_n, nm);
+                moistBudget(*this, "damp_wiggles_t", iter_n);
                 AtomUtils::damp_wiggles(ice,   &i_topography, true, true, true);
-                AtomUtils::damp_wiggles(c,     &i_topography, true, true, true);
+                moistBudget(*this, "smoothing of ice", iter_n);
+                damp_wiggles_c(c, i_topography);   // ATM_C_DAMP_GROUND
+                moistBudget(*this, "smoothing of c + ground row", iter_n);
                 AtomUtils::damp_wiggles(cloud, &i_topography, true, true, true);
+                moistBudget(*this, "smoothing of cloud", iter_n);
+
+                cloudProbe(*this, "damp_wiggles c, cloud, ice", iter_n, nm);
 
                 iceCensusFn(*this, "A1 post damp_wiggles, pre ice scheme");
                 switch(CategoryIceScheme){                              // rain, snow graupel and precipitation production and reduction
@@ -1872,11 +2071,13 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
 
                 iceCensusFn(*this, "A2 post ice scheme, pre MoistConvection");
                 groundProbe(*this, "ice scheme", iter_n, nm);
+                moistBudget(*this, "ice scheme", iter_n);
                 AtomUtils::damp_wiggles(P_rain, &i_topography, true, true, true);
                 AtomUtils::damp_wiggles(P_snow, &i_topography, true, true, true);
 
                 convectionStep(*this, iter_n);                          // ATM_CONV_SCHEME: moist adjustment (default) or Tiedtke
                 groundProbe(*this, "convectionStep", iter_n, nm);
+                moistBudget(*this, "convectionStep", iter_n);
 
                 AtomUtils::damp_wiggles(P_conv, &i_topography, true, true, true);
                 AtomUtils::damp_wiggles(E_u,    &i_topography, true, true, true);
@@ -2145,6 +2346,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
                 }
                 iceCensusFn(*this, "B1 leaving moist block, post cloud_cap clamp");
                 groundProbe(*this, "rest of moist block", iter_n, nm);
+                moistBudget(*this, "rest (cloud_cap clamp)", iter_n);
             }  // moist_phys_active
 
             // ATHAD: water vapour's physical CEILING, enforced EVERY iteration.
@@ -2210,6 +2412,7 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
             // has no CO2 source or sink, so any drift is transport error.
             ThermoAtm(*this).co2Column(iter_n % diagnosticStride() == 0);
             ThermoAtm(*this).waterBudget(iter_n % diagnosticStride() == 0, "post-moist");
+            if(MoistBudget::on() && (moist_phys_start_iter <= 0 || total_iter_count > moist_phys_start_iter)) moistBudget(*this, "post-moist", iter_n);
             // ATM_PROGNOSTIC_T=1 (default 0, ported from ATHAD 2026-11-26): the temperature is no longer
             // prescribed by densities(), so the convective adjustment (dry; ATM_CONV_ADJ_MOIST=1 saturated
             // where saturated) restores the lapse rate first. Not called at all without the knob.
@@ -2225,7 +2428,11 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
             groundProbe(*this, "densities", iter_n, nm);
             ThermoAtm(*this).forces();
             ThermoAtm(*this).standAtm_DewPoint_HumidRel();              // International Standard Atmosphere temperature profile, dew point temperature, relative humidity profile
+            static const bool water_probe = [](){ const char* e = getenv("ATM_WATER_PROBE"); return e && atoi(e) != 0; }();
+            const bool water_print = water_probe && iter_n % diagnosticStride() == 0;
+            if(water_print) ThermoAtm(*this).waterBudget(true, "loop, before waterVapourEvaporation");
             ThermoAtm(*this).waterVapourEvaporation();                  // correction of surface water vapour by evaporation
+            if(water_print) ThermoAtm(*this).waterBudget(true, "loop, after waterVapourEvaporation");
             ThermoAtm(*this).latentSensibleHeat();                      // latent and sensible heat
             ThermoAtm(*this).vegetationLand();                          // vegetation on land
             groundProbe(*this, "forces .. vegetationLand", iter_n, nm);

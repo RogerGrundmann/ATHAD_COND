@@ -1611,12 +1611,40 @@ public:
                         // 0.99 rather than 1.0: the profile is built from q_sat in the first
                         // place, so exact equality is a rounding coin-flip and the lapse rate
                         // would flicker between the two branches from level to level.
-                        const double gamma = (q_v_p >= 0.99 * q_s)
+                        //
+                        // ATM_MOIST_CLOUDY (DEFAULT 1, =0 restores; ported from ATHAD_PERID 792e490 / b9a3d8a, register row
+                        // PERID-FIRST-LAYER; use it only together with ATM_C_DAMP_GROUND and ATM_SAT_KEEP_GROUND): a cell whose
+                        // vapour + cloud + ice reach q_s is saturated too. Cloud in air below saturation evaporates until the air is
+                        // saturated, so such a parcel follows the moist adiabat. The vapour-only test turns a cloudy cell dry when
+                        // its vapour is a little below 0.99 q_s, e.g. after the smoothing of c at the ground, or when this routine
+                        // puts back a warmer T than the one SaturationAdjustment worked at; all the air above is then ~2-3 K colder
+                        // (measured in ATHAD_PERID). 0 = the vapour-only test. Still an on/off switch in time (PERID T5, it 690).
+                        static const bool moist_cloudy = [](){
+                            const char* e = getenv("ATM_MOIST_CLOUDY"); return !e || atoi(e) != 0; }();
+                        const bool saturated = q_v_p >= 0.99 * q_s
+                            || (moist_cloudy && q_v_p + m.cloud.x[i-1][j][k] + m.ice.x[i-1][j][k] >= q_s);
+                        const double gamma = saturated
                             ? SaturationH2O::moistLapse(T_prev, p_prev, M_nw,
                                                         cp_loc, R_loc, m.g)
                             : m.g / cp_loc;
 
                         const double T_ad = T_prev - gamma * dz;
+
+                        // ATM_TRAP_BORDER (DEFAULT 1, =0 restores; ported from ATHAD_PERID 01e5950) -- THE COLD TRAP IS WHERE THE
+                        // COLUMN REACHES t_skin, NOT THE FIRST MODEL LEVEL THAT IS AT t_skin. The adiabat crosses t_skin between two
+                        // levels, at a higher pressure than the level above it, and water has to pass that point: q_sat there limits
+                        // everything above. In ATHAD_PERID the level-only limit was 1-43 % too high and jumped with the level number.
+                        // Set-up sweep only. Same lapse rate and hydrostatic step as the layer, stopped at the crossing; T and p at
+                        // the levels do not change here.
+                        static const bool trap_border = [](){
+                            const char* e = getenv("ATM_TRAP_BORDER"); return !e || atoi(e) != 0; }();
+                        if (trap_border && set_water_profile && T_prev > m.t_skin && T_ad < m.t_skin) {
+                            const double dz_b = (T_prev - m.t_skin) / gamma;
+                            const double p_b  = p_prev * exp(-m.g * dz_b / (R_loc * 0.5 * (T_prev + m.t_skin)));
+                            const double q_b  = SaturationH2O::saturationMassFractionAt(
+                                                    m.t_skin, p_b, AtmMixture::M_nonwater(q_v, q_c, M_bg));
+                            if (q_b < q_sat_min) q_sat_min = q_b;
+                        }
 
                         // Isothermal once the adiabat drops below the radiative skin value.
                         // ATM_PROGNOSTIC_T=1 (see prognosticT()): keep the computed temperature in the time loop.
