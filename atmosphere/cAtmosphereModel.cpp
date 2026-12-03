@@ -79,6 +79,112 @@ static void damp_wiggles_c(Array& c, const std::vector<std::vector<int>>& i_topo
         for (int k = 0; k < c.km; k++) c.x[i_topography[j][k]][j][k] = ground[(size_t)j * c.km + k];
 }
 
+// ATM_MOIST_SMOOTH=<0|1|2> (default 0; register row HAD-RK-BASE; ported 2026-12-03 from ATHAD_PERID 80d6fb7, 998025d, 965a2f6, 965ab8e, a41a5f5; the measurements quoted are ATHAD_PERID's) -- THE SMOOTHING OF c, cloud AND ice (set-up and moist block).
+// 0: damp_wiggles in k, j and i, and damp_wiggles_c for c: 1-2-1 in the level number, with no layer masses. Measured
+//    (ATM_MOIST_BUDGET): it adds +0.022 % of the water per call, the difference of larger errors, because the ground row of c is
+//    put back while the air keeps what it took from it; its vertical pass also puts cloud into the ground row.
+// 1 (B): the horizontal passes as before; the vertical pass in flux form on the air rows only. Between two rows
+//    F = 0.25 min(M_i, M_i+1) (q_i+1 - q_i), M = the row's air mass (dp), and M_i q_i changes by the difference of its two F:
+//    the column's water does not change, and as no row gives more than half of itself (min), q >= 0 stays. With equal
+//    masses it is the 1-2-1 filter.
+// 2 (C): the horizontal passes only.
+// In 1 and 2 the ground row of all three fields is put back, so nothing is exchanged with it, and the MERIDIONAL pass is in
+// flux form too (2026-12-01, after ATM_RK_MOIST_BASE made its loss of 0.0024 % of the water per call real): between two
+// latitude rows F = 0.25 min(W_j, W_j+1) (q_j+1 - q_j), W = cos(lat) dp, air rows only. A level's sum of W q does not
+// change and q >= 0 stays; the pole rows have W = 0 and take no part. The zonal pass is unchanged. Temperature is not touched.
+// ATM_C_NO_MERID=1 (default 0 = off; modes 1 and 2 only): no meridional pass for VAPOUR (cloud and ice keep theirs, the zonal pass
+// stays). The pass moves vapour to the colder poles, where it condenses; with ATM_RK_MOIST_BASE=1 that cloud stays (pair P0 / P1).
+// ATM_CLOUD_NO_MERID=1 (default 0 = off; modes 1 and 2 only): the same for the CLOUD WATER (ice keeps its pass).
+// ATM_ICE_NO_MERID=1 (default 0 = off; modes 1 and 2 only): the same for the ICE. Its pass feeds the cloud spike at 58 N / S.
+static int moistSmoothMode()
+{
+    static const int v = [](){ const char* e = getenv("ATM_MOIST_SMOOTH"); const int n = e ? atoi(e) : 0; return (n == 1 || n == 2) ? n : 0; }();
+    return v;
+}
+static void dampMoist(Array& q, const Array& p_stat, const std::vector<std::vector<int>>& i_topography, bool is_c, const char* name)
+{
+    const int mode = moistSmoothMode();
+    if (mode == 0) {
+        if (is_c) damp_wiggles_c(q, i_topography);
+        else      AtomUtils::damp_wiggles(q, &i_topography, true, true, true);
+        return;
+    }
+    const int im = q.im, jm = q.jm, km = q.km;
+    std::vector<double> ground((size_t)jm * km);
+    for (int j = 0; j < jm; j++)
+        for (int k = 0; k < km; k++) ground[(size_t)j * km + k] = q.x[i_topography[j][k]][j][k];
+    static const bool check = [](){ const char* e = getenv("ATM_MOIST_BUDGET"); return e && atoi(e) != 0; }();
+    // The check's sums run over 2.6 million cells: in double their own rounding reached 1.1e-12 of the total (2026-12-01), as large as
+    // the limit of the test. They are long double now; the plain double sums are printed beside them. Print-only.
+    long double before = 0.0L, after = 0.0L;
+    double before_d = 0.0, after_d = 0.0, q_min = 0.0;
+    AtomUtils::damp_wiggles(q, &i_topography, false, false, true);       // zonal
+    static const bool no_merid_c = [](){ const char* e = getenv("ATM_C_NO_MERID"); const bool on = e && atoi(e) != 0;
+        if (on) printf("      ATM_C_NO_MERID=1: no meridional smoothing of the vapour\n");
+        return on; }();
+    static const bool no_merid_cloud = [](){ const char* e = getenv("ATM_CLOUD_NO_MERID"); const bool on = e && atoi(e) != 0;
+        if (on) printf("      ATM_CLOUD_NO_MERID=1: no meridional smoothing of the cloud water\n");
+        return on; }();
+    static const bool no_merid_ice = [](){ const char* e = getenv("ATM_ICE_NO_MERID"); const bool on = e && atoi(e) != 0;
+        if (on) printf("      ATM_ICE_NO_MERID=1: no meridional smoothing of the ice\n");
+        return on; }();
+    const bool merid = !(is_c && no_merid_c) && !(no_merid_cloud && std::string(name) == "cloud")
+                                             && !(no_merid_ice   && std::string(name) == "ice");
+    if (merid) {
+    #pragma omp parallel for collapse(2) schedule(static) reduction(+:before,after,before_d,after_d) reduction(min:q_min)
+    for (int i = 1; i < im; i++) {                                      // meridional, flux form
+        for (int k = 0; k < km; k++) {
+            auto weight = [&](int j) {
+                if (j <= 0 || j >= jm - 1 || i <= i_topography[j][k]) return 0.0;   // the poles have no area; air rows only
+                const double d = (i < im - 1) ? p_stat.x[i][j][k] - p_stat.x[i+1][j][k] : p_stat.x[i][j][k];
+                return (d > 0.0) ? d * std::cos((j / (double)(jm - 1) - 0.5) * M_PI) : 0.0; };
+            double F_before = 0.0, q_j = q.x[i][0][k], W_j = weight(0);
+            for (int j = 0; j < jm; j++) {
+                const double q_next = (j < jm - 1) ? q.x[i][j+1][k] : 0.0;
+                const double W_next = (j < jm - 1) ? weight(j + 1)  : 0.0;
+                const double F = 0.25 * std::min(W_j, W_next) * (q_next - q_j);
+                const double q_new = (W_j > 0.0) ? q_j + (F - F_before) / W_j : q_j;
+                q.x[i][j][k] = q_new;
+                if (check) { before += (long double)W_j * q_j; after += (long double)W_j * q_new; before_d += W_j * q_j; after_d += W_j * q_new;
+                             q_min = std::min(q_min, q_new); }
+                F_before = F; q_j = q_next; W_j = W_next;
+            }
+        }
+    }
+    }
+    if (check && merid)
+        printf("      [moist flux] %-5s meridional pass: sum(dp cos q) %.10Le -> %.10Le, relative change %+.2Le, lowest value %+.2e (plain double sums: %+.2e)\n",
+               name, before, after, (before > 0.0L) ? after / before - 1.0L : 0.0L, q_min, (before_d > 0.0) ? after_d / before_d - 1.0 : 0.0);
+    for (int j = 0; j < jm; j++)
+        for (int k = 0; k < km; k++) q.x[i_topography[j][k]][j][k] = ground[(size_t)j * km + k];
+    if (mode != 1) return;
+
+    before = after = 0.0L; before_d = after_d = q_min = 0.0;
+    #pragma omp parallel for collapse(2) schedule(static) reduction(+:before,after,before_d,after_d) reduction(min:q_min)
+    for (int j = 0; j < jm; j++) {
+        for (int k = 0; k < km; k++) {
+            const int i0 = i_topography[j][k] + 1;                      // the first air row
+            auto mass = [&](int i) {                                    // dp, as in waterBudget(); a top row without one takes no part
+                const double d = (i < im - 1) ? p_stat.x[i][j][k] - p_stat.x[i+1][j][k] : p_stat.x[i][j][k];
+                return (d > 0.0) ? d : 0.0; };
+            double F_below = 0.0, q_i = q.x[i0][j][k], M_i = mass(i0);
+            for (int i = i0; i < im; i++) {
+                const double q_up = (i < im - 1) ? q.x[i+1][j][k] : 0.0;
+                const double M_up = (i < im - 1) ? mass(i + 1)     : 0.0;
+                const double F = (i < im - 1) ? 0.25 * std::min(M_i, M_up) * (q_up - q_i) : 0.0;
+                const double q_new = (M_i > 0.0) ? q_i + (F - F_below) / M_i : q_i;
+                q.x[i][j][k] = q_new;
+                if (check) { before += (long double)M_i * q_i; after += (long double)M_i * q_new; before_d += M_i * q_i; after_d += M_i * q_new;
+                             q_min = std::min(q_min, q_new); }
+                F_below = F; q_i = q_up; M_i = M_up;
+            }
+        }
+    }
+    if (check)
+        printf("      [moist flux] %-5s vertical pass: sum(dp q) %.10Le -> %.10Le, relative change %+.2Le, lowest value %+.2e (plain double sums: %+.2e)\n",
+               name, before, after, (before > 0.0L) ? after / before - 1.0L : 0.0L, q_min, (before_d > 0.0) ? after_d / before_d - 1.0 : 0.0);
+}
+
 
 using namespace std;
 using namespace tinyxml2;
@@ -1349,9 +1455,9 @@ void cAtmosphereModel::RunTimeSlice(int Ma){
 //    goto Printout;
 
     SaturationAdjustment(*this).run();                                  // based on the initial distribution, recomputation of the cloud water and cloud ice formation in case of saturated water vapour detected
-    AtomUtils::damp_wiggles(ice,   &i_topography, true, true, true);
-    damp_wiggles_c(c, i_topography);   // ATM_C_DAMP_GROUND
-    AtomUtils::damp_wiggles(cloud, &i_topography, true, true, true);
+    dampMoist(ice,   p_stat, i_topography, false, "ice");               // ATM_MOIST_SMOOTH (see the helper)
+    dampMoist(c,     p_stat, i_topography, true,  "c");                 // and ATM_C_DAMP_GROUND
+    dampMoist(cloud, p_stat, i_topography, false, "cloud");
 
     ThermoAtm(*this).precipitableWater();
 
@@ -2024,6 +2130,13 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
                 ThermoAtm(*this).waterBudget(iter_n % diagnosticStride() == 0, "post-RK4");
                 moistBudget(*this, "post-RK4", iter_n);
 
+                if (rkMoistBase() && !ThermoAtm::prognosticT()) {       // ATM_RK_MOIST_BASE (1): t without the radiation's change
+                    #pragma omp parallel for collapse(2) schedule(static)
+                    for (int j = 0; j < jm; j++)
+                        for (int k = 0; k < km; k++)
+                            for (int i = i_topography[j][k] + 1; i < im; i++) t.x[i][j][k] = tn.x[i][j][k];
+                }
+
                 iceCensusFn(*this, "A0 entering moist block, pre SaturationAdjustment");
                 cloudProbe(*this, "before SaturationAdjustment", iter_n, nm);
                 SaturationAdjustment(*this).run();                      // based on the initial distribution, recomputation of the cloud water and cloud ice formation in case of saturated water vapour detected
@@ -2045,11 +2158,11 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
                 damp_wiggles_t(t, i_topography);   // ATM_T_DAMP_GROUND: the ground row is not in the vertical pass
                 groundProbe(*this, "damp_wiggles_t (moist block)", iter_n, nm);
                 moistBudget(*this, "damp_wiggles_t", iter_n);
-                AtomUtils::damp_wiggles(ice,   &i_topography, true, true, true);
+                dampMoist(ice,   p_stat, i_topography, false, "ice");   // ATM_MOIST_SMOOTH (see the helper)
                 moistBudget(*this, "smoothing of ice", iter_n);
-                damp_wiggles_c(c, i_topography);   // ATM_C_DAMP_GROUND
+                dampMoist(c,     p_stat, i_topography, true,  "c");     // and ATM_C_DAMP_GROUND
                 moistBudget(*this, "smoothing of c + ground row", iter_n);
-                AtomUtils::damp_wiggles(cloud, &i_topography, true, true, true);
+                dampMoist(cloud, p_stat, i_topography, false, "cloud");
                 moistBudget(*this, "smoothing of cloud", iter_n);
 
                 cloudProbe(*this, "damp_wiggles c, cloud, ice", iter_n, nm);
@@ -2426,6 +2539,18 @@ cout << endl << endl << endl << "      AGCM: run_3D_loop atm ...................
             }
             ThermoAtm(*this).densities(false, true);
             groundProbe(*this, "densities", iter_n, nm);
+            if (rkMoistBase() && (moist_phys_start_iter <= 0 || total_iter_count > moist_phys_start_iter)) {
+                #pragma omp parallel for collapse(2) schedule(static)   // ATM_RK_MOIST_BASE (2): RK4 starts from this state
+                for (int j = 0; j < jm; j++)
+                    for (int k = 0; k < km; k++)
+                        for (int i = i_topography[j][k] + 1; i < im - 1; i++) {
+                            tn.x[i][j][k]     = t.x[i][j][k];
+                            cn.x[i][j][k]     = c.x[i][j][k];
+                            cloudn.x[i][j][k] = cloud.x[i][j][k];
+                            icen.x[i][j][k]   = ice.x[i][j][k];
+                            grn.x[i][j][k]    = gr.x[i][j][k];
+                        }
+            }
             ThermoAtm(*this).forces();
             ThermoAtm(*this).standAtm_DewPoint_HumidRel();              // International Standard Atmosphere temperature profile, dew point temperature, relative humidity profile
             static const bool water_probe = [](){ const char* e = getenv("ATM_WATER_PROBE"); return e && atoi(e) != 0; }();

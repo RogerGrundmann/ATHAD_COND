@@ -712,6 +712,24 @@ private:
     //
     // ATM_METRIC_EXACT=1 switches to the true Jacobian. DEFAULT OFF: this moves every radial
     // derivative in the model and item 39 asks for the measurement before the flip.
+    // ATM_RK_MOIST_BASE=1 (default 0; register row HAD-RK-BASE; ported 2026-12-03 from ATHAD_PERID 60bb517) -- RK4 STARTS FROM WHAT THE MOIST STEP MADE.
+    // RK4 builds t, c, cloud, ice and gr as (saved copy) + dt k, and the copy is written by storeIntermediateData3D() at the
+    // end of the previous iteration: what the moist block and densities() change directly is dropped at rows 1 .. im-2, so the
+    // same condensation is made again at every moist call. apply_radiative_heating() runs after that copy is saved: RK4 does not
+    // use its change of t, but the next moist step does (1.0-1.75 K at 8-18 km), and densities() then puts t back. With 1, only in
+    // iterations with a moist step:
+    //   (1) before SaturationAdjustment the air's t goes back to the saved copy (tn), only while t is prescribed
+    //       (ATM_PROGNOSTIC_T=0; a copy without this would keep the air below saturation with cloud in it);
+    //   (2) after densities(), BEFORE waterVapourEvaporation(), t, c, cloud, ice and gr of rows 1 .. im-2 go into the saved copies
+    //       (so RK4 still drops the evaporation's air part, as before: it has no physical rate);
+    //   (3) S_c_c is left out of S_v and S_c (ThreeCatIceScheme): the copy already holds that condensation.
+    // The ground row is not touched. densities() still drops the latent heat (HAD-PROG-T). co2 and the wind are not copied.
+    static bool rkMoistBase(){
+        static const bool v = [](){
+            const char* e = getenv("ATM_RK_MOIST_BASE"); return e && atoi(e) != 0; }();
+        return v;
+    }
+
     static bool metricExact(){
         static const bool v = [](){
             const char* e = getenv("ATM_METRIC_EXACT"); return e && atoi(e) != 0; }();

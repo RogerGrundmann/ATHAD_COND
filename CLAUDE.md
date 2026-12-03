@@ -575,6 +575,43 @@ share is 0, the ground row's total unchanged (-0.014 K: the horizontal `damp_wig
 -1.68 K.) **Byte check** (2 it from scratch, 2 threads, every writer at 2): `=0` against the binary before the knob 16 / 16
 identical; the default also 16 / 16 -- on the prescribed default branch the adjustment does not reach the ground in 2 it.
 
+## Ported from ATHAD_PERID 2026-12-03: `ATM_RK_MOIST_BASE`, `ATM_MOIST_SMOOTH`, `ATM_C/CLOUD/ICE_NO_MERID`, ALL DEFAULT 0 -- and run S4
+
+The user's instruction: this tree's water curve in `family_phase.png` deviated from the ice curve in its cold top ("use ports from
+PERID for this region"). Ports of ATHAD_PERID 80d6fb7, 998025d, 965a2f6, 965ab8e, a41a5f5 (the `dampMoist` smoother with a
+conserving meridional pass, modes 1 / 2, and the three NO_MERID switches) and 60bb517 (RK4 starts from what the moist step made;
+`rkMoistBase()` in `cAtmosphereModel.h`, `S_c_c` left out in `ThreeCatIceScheme.h`), register row HAD-RK-BASE. PERID's
+`moistSmooth()` copies are not ported (as on 12-02). **Byte check** (python/port_2026-12-03, 2 it from scratch, 4 threads, every
+writer at 2, against `3e7ae19`): unset 16 / 16, S4's knobs 2 / 16; same 41 compiler warnings; `make test` passes.
+
+**Why the curve deviated** (default `run_1000` of 11-27, equator, iteration 500 -- before the 12-02 port, so without
+`ATM_SAT_KEEP_COLD`): the cold top was supersaturated, 1.06-1.07 over liquid at 277-292 K and 1.08 / 1.43 / 2.92 / 1.41 over ice
+at 259 / 244 / 226 / 221 K, the model's own `q_sat` agreeing.
+
+**Run S4 = ATHAD_PERID step 4's settings** (`ATM_SAT_PHASE_AVAIL=1 ATM_RK_MOIST_BASE=1 ATM_MOIST_SMOOTH=2 ATM_C_NO_MERID=1
+ATM_CLOUD_NO_MERID=1 ATM_ICE_NO_MERID=1 ATM_SFC_COUPLE=1 ATM_SFC_ACCEL=1`, the 12-02 group-1 defaults on), python/s4_2026-12-03,
+500 it from scratch, 24 threads, 7228 s (parked ~1 h in the middle with SIGSTOP while ATHAD ran; a stopped process resumes
+exactly), no NaN. Equator, iteration 500 (`icecheck.py`):
+
+| level | T | default: e / p_sat | S4: e / p_sat | S4 cloud / ice [g/kg] |
+|---|---|---|---|---|
+| 31 | 292 K | 1.072 (liquid) | **1.003** | 0.1 / 0 |
+| 32 | 277 K | 1.060 (liquid) | **1.004** | 0 / 0 |
+| 33 | 260 K | 1.081 (ice) | **0.389** | 23.7 / 0 |
+| 34 | 244 K | 1.430 (ice) | **0.417** | 11.7 / 9.0 |
+| 35 | 227 K | 2.924 (ice) | **1.020** | 0 / 18.5 |
+| 36 | 221 K | 1.412 (ice) | **0.979** | 0 / 6.5 |
+
+Four of the six cold levels sit on their curve; **levels 33-34 fall to ~0.4 of saturation while holding 21-24 g/kg of
+condensate**, which such air should evaporate -- a new inconsistency, not understood. Also, against the default run at 500:
+water against frozen weights **-0.020 %** (default -0.165 %; initial values differ, 0.2948 against 0.2883 kg/kg, as the defaults
+of 12-02 and the coupled ground change the start); **OLR 247.17 -> 136.46 W/m2** with absorbed 270.78, i.e. close to sigma*t_skin^4
+(135.4), photosphere 64.2 km / 271.8 K -> 80.7 km / 232.2 K, emission from the isothermal top 0 -> 8.8 % of columns -- this tree
+moves toward ATHAD's `t_skin` pin on these settings; max cloud water 49.98 g/kg (on `cloud_cap`), max cloud ice 1.9 -> 24.7 g/kg;
+`[precip cap]` ~5.3e6 mm/d of rain cut at every call, surface rain on the 259.2 mm/d cap (not a mass, HAD-S-RATES).
+Not separated: which knob does what (all five and the coupled ground are on together). **This column is ATHAD_COND's curve in
+`family_phase.png` since 2026-12-03** (the user's choice, with the two dry cloudy levels stated).
+
 ## `ATM_PROGNOSTIC_T` and `ATM_CONV_ADJ_MOIST` (ported from ATHAD 2026-11-26, default 0)
 
 User: "port ATM_PROGNOSTIC_T to ATHAD_PERID and COND", with the moist option. **Default: the temperature is

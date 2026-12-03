@@ -653,6 +653,7 @@ private:
                         double S_c_c_ijk = m.S_c_c.x[i][j][k];
                         const double S_c_c_out = S_c_c_ijk;             // ATM_RATE_PROBE prints the adjustment's own rate
 
+                        if(cAtmosphereModel::rkMoistBase()) S_c_c_ijk = 0.0;   // (3): RK4's saved copy already holds it (ATM_RK_MOIST_BASE)
                         m.S_v.x[i][j][k] = -S_c_c_ijk + S_ev - S_i_dep - S_s_dep - S_g_dep - S_nuc;
                         m.S_c.x[i][j][k] =  S_c_c_ijk - S_c_au - S_ac - S_c_frz + S_i_melt
                                            - S_s_rim - S_g_rim - S_s_shed - S_g_shed;
