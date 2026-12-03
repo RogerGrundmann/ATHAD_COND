@@ -612,7 +612,12 @@ moves toward ATHAD's `t_skin` pin on these settings; max cloud water 49.98 g/kg 
 Not separated: which knob does what (all five and the coupled ground are on together). **This column is ATHAD_COND's curve in
 `family_phase.png` since 2026-12-03** (the user's choice, with the two dry cloudy levels stated).
 
-## `ATM_SAT_CLAMP_PHASE` -- clampAndFade tests against the Newton loop's curve (2026-12-03), DEFAULT 0
+## `ATM_SAT_CLAMP_PHASE` -- clampAndFade tests against the Newton loop's curve (2026-12-03), DEFAULT 1 since 2026-12-03 (=0 restores)
+
+**DEFAULT 1 SINCE 2026-12-03** (the user's instruction, "turn it on by default"); `ATM_SAT_CLAMP_PHASE=0` restores the old behaviour.
+**Every number in this file from before it belongs to the old branch.** Byte check (python/clampdef_2026-12-03, 2 it from scratch,
+4 threads, every writer at 2, against the binary of the previous HEAD): `=0` 16 / 16 output files identical; the new default 3 / 16
+identical. No NaN.
 
 The user's instruction ("COND's S4 column has two levels, try to find why", then "write the repair, default 0, with byte check").
 On run S4 the equatorial levels 33 (260 K) and 34 (244 K) sat at ~0.4 of saturation holding 24 and 21 g/kg of condensate, frozen
@@ -646,8 +651,10 @@ identical; S4's knobs + the switch 2 / 16, and 12 / 16 differ from S4's knobs al
 | | water against frozen weights | -0.0017 % | -0.0017 % |
 
 (The printed q_sat is over ice below 273.16 K.) Both levels now sit at saturation and the stuck condensate is gone; the levels
-above and below barely move. Default 0 pending a decision; the same `clampAndFade` exists in ATHAD and ATHAD_PERID, not checked
-there. Not rerun for 500 iterations, so `family_phase.png` still shows S4 without it.
+above and below barely move. The same `clampAndFade` exists in ATHAD and ATHAD_PERID; ported there the same day (default 1 in all three). **Rerun of S4 with the switch on (its new default), 500 it** (python/s4clamp_2026-12-03, 24 threads, 55 min, no NaN): levels 33 / 34
+at 0.90 / 0.83 of liquid and 1.02 / 1.09 of ice saturation, holding 0.0 / 4.2 g/kg of condensate (S4 without: 0.37 / 0.41 of liquid,
+23.7 / 20.7 g/kg); no cell of the k = 87 slice has the signature (143 band cells with condensate, none below 90 % RH); OLR 136.08
+against 136.46 W/m2, water against frozen weights -0.0202 % against -0.0201 %. This column is COND's curve in `family_phase.png` since.
 
 ## `ATM_PROGNOSTIC_T` and `ATM_CONV_ADJ_MOIST` (ported from ATHAD 2026-11-26, default 0)
 
