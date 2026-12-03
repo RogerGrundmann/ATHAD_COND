@@ -178,6 +178,18 @@ private:
     static inline const bool keep_cold = [](){
         const char* e = getenv("ATM_SAT_KEEP_COLD"); return !e || atoi(e) != 0; }();
 
+    // ATM_SAT_CLAMP_PHASE (DEFAULT 0 = the old behaviour; 2026-12-03, run S4, levels_2026-12-03) -- clampAndFade's supersaturation
+    // removal tests c against saturationPressureAuto, i.e. the ICE curve below the triple point, but puts the excess into CLOUD WATER
+    // wherever T >= t_00. adjustSaturation's Newton loop, called just before, targets the curve of the condensate the cell holds
+    // ((q_c*q_liq + q_i*q_ice)/(q_c + q_i)), i.e. LIQUID in a cell with cloud water only. Between 236 and 273 K the two undo each
+    // other: measured at COND's equator level 33 (S4, iteration 40) the loop evaporates 4 g/kg (vapour 14.2 -> 18.2 g/kg, 261.8 ->
+    // 250.5 K, 100 % over liquid), the clamp finds that 1.3x over ICE and condenses it back into cloud water with its heat, and
+    // densities() resets T: a fixed point at ~0.37 of liquid saturation holding 24 g/kg of cloud, frozen from it ~40 to 500.
+    // With 1 the clamp uses the loop's target: the condensate-weighted curve where the cell holds condensate, and otherwise the
+    // curve of the phase the excess goes into (liquid for T >= t_00, ice below). The excess still goes where it went.
+    static inline const bool clamp_phase = [](){
+        const char* e = getenv("ATM_SAT_CLAMP_PHASE"); return e && atoi(e) != 0; }();
+
     // ATM_SATADJ_DIAG=1 -- THE WATER BUDGET OF THIS ROUTINE, CLIP BY CLIP. Print-only, default
     // off: no field is written and no branch below changes; the sums are OpenMP reductions of
     // doubles, so the PRINTED figures can move in their last digits with the thread count while
@@ -820,8 +832,18 @@ private:
                     const double M_other = AtmMixture::M_nonwater(c_row[k], m.co2.x[i][j][k],
                                                                   m.m_comp.M_bg);
                     const double E_sat = SaturationH2O::saturationPressureAuto(T_dim);
-                    const double q_sat = SaturationH2O::saturationMassFraction(
+                    double q_sat = SaturationH2O::saturationMassFraction(
                                              E_sat, p_local, M_other);
+                    if (clamp_phase) {                                   // ATM_SAT_CLAMP_PHASE: the loop's target
+                        const double q_liq = SaturationH2O::saturationMassFraction(
+                            SaturationH2O::saturationPressure(T_dim), p_local, M_other);
+                        const double q_ice = SaturationH2O::saturationMassFraction(
+                            SaturationH2O::sublimationPressure(T_dim), p_local, M_other);
+                        const double q_sum = cloud_row[k] + ice_row[k];
+                        q_sat = (q_sum > 1e-12)
+                            ? (cloud_row[k] * q_liq + ice_row[k] * q_ice) / q_sum
+                            : ((T_dim >= m.t_00) ? q_liq : q_ice);
+                    }
                     if (c_row[k] > q_sat) {
                         // item 75: keep the entry state so a step that lands in an
                         // impossible one can be rejected below.

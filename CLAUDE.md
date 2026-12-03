@@ -612,6 +612,43 @@ moves toward ATHAD's `t_skin` pin on these settings; max cloud water 49.98 g/kg 
 Not separated: which knob does what (all five and the coupled ground are on together). **This column is ATHAD_COND's curve in
 `family_phase.png` since 2026-12-03** (the user's choice, with the two dry cloudy levels stated).
 
+## `ATM_SAT_CLAMP_PHASE` -- clampAndFade tests against the Newton loop's curve (2026-12-03), DEFAULT 0
+
+The user's instruction ("COND's S4 column has two levels, try to find why", then "write the repair, default 0, with byte check").
+On run S4 the equatorial levels 33 (260 K) and 34 (244 K) sat at ~0.4 of saturation holding 24 and 21 g/kg of condensate, frozen
+to the printed digit from iteration ~40 to 500.
+
+**Cause: two steps of SaturationAdjustment use different saturation curves and undo each other.** `ATM_SAT_TRACE` on level 33
+(python/levels_2026-12-03, run TR, iteration 40): the Newton loop, whose target is the condensate-weighted curve -- LIQUID in a
+cell holding only cloud water -- evaporates 4 g/kg (vapour 14.2 -> 18.2 g/kg, 261.8 -> 250.5 K, 100 % over liquid). Then
+`clampAndFade` tests c against `saturationPressureAuto`, the ICE curve below the triple point (~0.78 of liquid at 250 K), finds the
+new vapour supersaturated and condenses the excess back into CLOUD WATER (T >= t_00) with its heat; `densities()` resets T. The
+cloud probe (run CP, k = 87) shows the stage sums: SaturationAdjustment's net change per call ~0, the cell at c/q_sat 0.37 before
+and after. Water and energy close over the cycle, hence the frozen state. Level 34 is the same in mixed phase. Not a PERID port
+defect; S4 shows it, presumably because `ATM_RK_MOIST_BASE` keeps the moist step's result (not checked).
+
+**The switch** (`SaturationAdjustment.h`, `clamp_phase`): with `ATM_SAT_CLAMP_PHASE=1` the clamp uses the loop's target -- the
+curves weighted by the cloud water and ice the cell holds, and in a cell without condensate the curve of the phase the excess goes
+into (liquid for T >= t_00, ice below). Where the excess goes is unchanged.
+
+**Byte check** (python/clamp_2026-12-03, 2 it from scratch, 4 threads, every writer at 2, against `bb83ccb`): unset 16 / 16
+identical; S4's knobs + the switch 2 / 16, and 12 / 16 differ from S4's knobs alone. `make test` passes, no NaN.
+
+**Measured** (run CC = CP + the switch, 40 it, 24 threads; printed equator column, k = 0, iteration 40):
+
+| level | | without (CP) | with (CC) |
+|---|---|---|---|
+| 33 (68 km) | vapour / q_sat | 14.1 / 37.1 g/kg | 37.7 / 37.3 g/kg |
+| | cloud + ice | 23.6 g/kg | 0.0 |
+| 34 (74 km) | vapour / q_sat | 9.7 / 23.7 g/kg | 26.8 / 24.0 g/kg |
+| | cloud + ice | 20.7 g/kg | 3.5 g/kg |
+| | OLR | 137.06 W/m2 | 136.46 W/m2 |
+| | water against frozen weights | -0.0017 % | -0.0017 % |
+
+(The printed q_sat is over ice below 273.16 K.) Both levels now sit at saturation and the stuck condensate is gone; the levels
+above and below barely move. Default 0 pending a decision; the same `clampAndFade` exists in ATHAD and ATHAD_PERID, not checked
+there. Not rerun for 500 iterations, so `family_phase.png` still shows S4 without it.
+
 ## `ATM_PROGNOSTIC_T` and `ATM_CONV_ADJ_MOIST` (ported from ATHAD 2026-11-26, default 0)
 
 User: "port ATM_PROGNOSTIC_T to ATHAD_PERID and COND", with the moist option. **Default: the temperature is
