@@ -17,6 +17,17 @@ genuine no-op. Here water is subcritical everywhere and **condensation is live f
 surface up**. Every path ATHAD made inert is one this model depends on. See "Four
 invariants" below — invariant 2 is inverted, the other three are not.
 
+## `ATM_RK_TRUE` -- a true RK4 (ported from ATHAD 0144e06, 2026-12-05), DEFAULT 1 (=0 restores)
+
+The user's instruction ("port the true RK4 to ATHAD_COND and ATHAD_PERID", then "make it default in all three"). The shipped RK4 in
+`RungeKutta_Atm_Turb.cpp` runs all four stages on one cell and writes in place, so stages 2-4 read neighbours already at n+1 or still
+at n; in ATHAD that broke the N-S symmetry (the RK4 step of iteration 1 alone: u 1.4e-05 of its max; reversing the j sweep with
+`ATM_RK_JREV=1` flipped its sign) and, under `collapse(2)` over (i,j), was a race (thread-count and run-to-run dependence). This
+tree's file was the same code. `ATM_RK_TRUE=1` evaluates each stage's RHS for all interior cells from one state, then updates (same
+base, entry state and clamps; 11 accumulators, ~0.24 GB at im = 41). **Every number in this file from before 2026-12-05
+belongs to the in-place RK4**, reachable with `ATM_RK_TRUE=0`. Checks (`python/rktrue_2026-12-05`, 2 it from scratch, every writer
+at 2): the port with the switch unset 16 / 16 output files byte-identical to the HEAD before it; on, no NaN; 4 against 8 threads 14 / 16 identical, the two that differ only in `Dis_Source` (464 cells, at most 9e-5 of its max; every prognostic field and all 180 printed extrema identical) -- a turbulence diagnostic outside the RK4, not attributed. The flip: `ATM_RK_TRUE=0` against the HEAD before, and the new default against the switch on, both checked byte for byte (flip.sh). Details and the ATHAD measurements: ATHAD's CLAUDE.md, same heading.
+
 ## Build, run, test
 
 ```bash

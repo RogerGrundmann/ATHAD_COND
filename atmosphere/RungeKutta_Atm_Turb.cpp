@@ -104,9 +104,105 @@ void cAtmosphereModel::solveRungeKutta_Atmosphere_Turb(){
         costhe_tbl[j] = cos(the.z[j]);
     }
 
+    // ATM_RK_TRUE (DEFAULT 1 since 2026-12-05, the user's instruction; =0 restores the in-place RK4; register row HAD-NS-ASYM) -- A TRUE RK4. The loop below runs all four stages on
+    // one cell and writes the result straight into t, u, v, ...; stages 2-4 at (i,j,k) then read neighbours that are
+    // already at n+1 (j-1, k-1, i-1) or still at n (j+1, k+1, i+1) instead of at the same intermediate stage, so the sweep
+    // direction enters the result (ATM_RK_JREV flips the sign of the N-S asymmetry exactly) and, under collapse(2) over
+    // (i,j), a neighbour at a thread's block edge is written by another thread while it is read: a race, i.e. thread-count
+    // and run-to-run dependence. With 1, each stage evaluates the RHS for ALL interior cells from one frozen state (pass A),
+    // and only then updates the fields (pass B): k1 = RHS(entry state), state = base + dt/2 k1, k2 = RHS(state), ...,
+    // final = base + dt/6 (k1 + 2k2 + 2k3 + k4). The base (tn, un, ...), the stage-1 state (the fields as they enter) and
+    // every clamp are the same as in the loop below; only the time level of the neighbours changes. The RHS writes no state
+    // field it reads at a neighbour (nue is read at neighbours and set in TurbulenceAtm, not here), so pass A is race-free.
+    // Memory: 11 accumulators of im*jm*km doubles (~0.24 GB at im = 41). =0: the loop below, unchanged (the in-place RK4, the default before 2026-12-05).
+    static const bool rk_true = [](){ const char* e = getenv("ATM_RK_TRUE"); const bool on = !e || atoi(e) != 0;   // default 1
+        printf(on ? "      AGCM: ATM_RK_TRUE=1 (default) -- true RK4 (each stage's RHS from one frozen state for all cells)\n"
+                  : "      AGCM: ATM_RK_TRUE=0 -- the in-place RK4 (before 2026-12-05): breaks N-S symmetry, thread-count dependent\n");
+        return on; }();
+    if (rk_true) {
+        auto make_geo = [&](int i, int j, CellGeometry& geo) {       // the same geometry as the loop below
+            geo.rm       = rad.z[i];
+            geo.rm2      = geo.rm * geo.rm;
+            geo.exp_rm   = metricExpRm(geo.rm);
+            geo.exp_2_rm = geo.exp_rm * geo.exp_rm;
+            geo.curv     = metricCurv(geo.rm);
+            geo.sinthe  = sinthe_tbl[j];
+            geo.sinthe2 = geo.sinthe * geo.sinthe;
+            geo.costhe  = costhe_tbl[j];
+            const double rmet  = metricRadius(geo.rm);
+            const double rmet2 = rmet * rmet;
+            geo.inv_rm               = 1.0 / rmet;
+            geo.inv_rm2              = 1.0 / rmet2;
+            geo.inv_rmsinthe         = 1.0 / (rmet * geo.sinthe);
+            geo.inv_rm2sinthe        = geo.inv_rm2 / geo.sinthe;
+            geo.inv_rm2sinthe2       = geo.inv_rm2 / geo.sinthe2;
+            geo.costhe_inv_rm2sinthe = geo.costhe * geo.inv_rm2sinthe;
+            geo.inv_2dr   = inv_2dr;
+            geo.inv_2dthe = inv_2dthe;
+            geo.inv_2dphi = inv_2dphi;
+            geo.inv_dr2   = inv_dr2;
+            geo.inv_dthe2 = inv_dthe2;
+            geo.inv_dphi2 = inv_dphi2;
+        };
+        constexpr int NF = 11;
+        Array* F[NF] = { &t,  &u,  &v,  &w,  &c,  &cloud,  &ice,  &gr,  &co2,  &tke,  &dis  };
+        Array* B[NF] = { &tn, &un, &vn, &wn, &cn, &cloudn, &icen, &grn, &co2n, &tken, &disn };
+        Array* R[NF] = { &rhs_t, &rhs_u, &rhs_v, &rhs_w, &rhs_c, &rhs_cloud, &rhs_ice, &rhs_g, &rhs_co2, &rhs_tke, &rhs_dis };
+        static std::vector<double> acc[NF];
+        const size_t N = (size_t)im * jm * km;
+        for (int n = 0; n < NF; n++) if (acc[n].size() != N) acc[n].assign(N, 0.0);
+        auto clampF = [&](int n, double x) -> double {
+            if (n >= 4 && n <= 7) return std::max(0.0, x);          // c, cloud, ice, gr
+            if (n == 9)  return safe_clamp(x, 0.0, tke_max_nd);     // tke
+            if (n == 10) return std::max(1.0e-10, x);               // dis
+            return x;                                               // t, u, v, w, co2
+        };
+        for (int s = 1; s <= 4; s++) {
+            // pass A: every interior cell's RHS from the same state
+            #pragma omp parallel for collapse(2) schedule(static)
+            for (int i = 1; i < im-1; i++)
+                for (int j = 1; j < jm-1; j++) {
+                    CellGeometry geo;
+                    make_geo(i, j, geo);
+                    for (int k = 1; k < km-1; k++) cAtmosphereModel::RHS_Atmosphere_Turb(i, j, k, geo);
+                }
+            // pass B: accumulate k_s and move every cell to the next stage (or to n+1)
+            const double coef = (s == 3) ? dt : half_dt;
+            #pragma omp parallel for collapse(2) schedule(static)
+            for (int i = 1; i < im-1; i++)
+                for (int j = 1; j < jm-1; j++)
+                    for (int k = 1; k < km-1; k++) {
+                        const size_t idx = ((size_t)i * jm + j) * km + k;
+                        for (int n = 0; n < NF; n++) {
+                            const double kk = R[n]->x[i][j][k], base = B[n]->x[i][j][k];
+                            double& a = acc[n][idx];
+                            if (s == 1) a = kk; else if (s < 4) a += 2.0 * kk;
+                            if (s < 4) { F[n]->x[i][j][k] = clampF(n, base + kk * coef); continue; }
+                            const double raw = base + (a + kk) * dt_sixth;
+                            if (clip_diag && n >= 4 && n <= 7 && raw < 0.0) {
+                                const double wm = std::cos((j / (double)(jm - 1) - 0.5) * M_PI) * r_humid.x[i][j][k]
+                                                * (get_layer_height(i+1) - get_layer_height(i));
+                                const double add = -raw * wm;
+                                #pragma omp atomic
+                                clip_now[n - 4] += add;
+                                #pragma omp atomic
+                                clip_n[n - 4]++;
+                            }
+                            F[n]->x[i][j][k] = clampF(n, raw);
+                        }
+                    }
+        }
+    } else {
+
+    // ATM_RK_JREV=1 (debug, default 0; register row HAD-NS-ASYM, 2026-12-05): sweep j from the south pole northwards.
+    // This RK4 is cell-local and in place: stages 2-4 at (i,j,k) read neighbours that are already updated (j-1, k-1)
+    // or not yet (j+1, k+1), so the latitude sweep direction enters the result. If that is what breaks the N-S
+    // symmetry, reversing the sweep flips the sign of the asymmetry. Off: the loop is unchanged.
+    static const bool rk_jrev = [](){ const char* e = getenv("ATM_RK_JREV"); return e && atoi(e) != 0; }();
     #pragma omp parallel for collapse(2) schedule(static)
     for(int i = 1; i < im-1; i++){
-        for(int j = 1; j < jm-1; j++){
+        for(int jj = 1; jj < jm-1; jj++){
+            const int j = rk_jrev ? (jm - 1 - jj) : jj;
 
             // ---- Build geometry struct ONCE per (i,j) ----
             CellGeometry geo;
@@ -289,6 +385,8 @@ void cAtmosphereModel::solveRungeKutta_Atmosphere_Turb(){
             }
         }
     }
+
+    }   // ATM_RK_TRUE
 
     if (clip_diag) {
         double w = 0.0;
